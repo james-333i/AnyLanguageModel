@@ -223,6 +223,8 @@ public struct GeminiLanguageModel: LanguageModel {
         let effectiveThinking = customOptions?.thinking ?? .disabled
         let effectiveServerTools = customOptions?.serverTools ?? []
         let effectiveJsonMode = customOptions?.jsonMode
+        // Gemini's response schemas can be objects, primitives, or arrays, but not unions.
+        let responseSchema = ProviderResponseSchema(schema, generating: type, wrapping: .unionRoots)
 
         let url =
             baseURL
@@ -239,7 +241,7 @@ public struct GeminiLanguageModel: LanguageModel {
         // The text of earlier tool rounds, which string responses include.
         var earlierText = ""
 
-        var toolRounds = ToolRoundLimit(provider: "Gemini")
+        var toolRounds = ToolRoundLimit(provider: "Gemini", options: options)
         // Multi-turn conversation loop for tool calling
         while true {
             let requestContext = session.resolvedRequestContext()
@@ -255,7 +257,7 @@ public struct GeminiLanguageModel: LanguageModel {
                 contents: requestTranscript.toGeminiContent(),
                 tools: geminiTools,
                 generating: type,
-                schema: schema,
+                schema: responseSchema.schema,
                 options: options,
                 thinking: effectiveThinking,
                 jsonMode: effectiveJsonMode
@@ -288,7 +290,7 @@ public struct GeminiLanguageModel: LanguageModel {
 
             if !functionCalls.isEmpty {
                 // Resolve function calls
-                try toolRounds.record(functionCalls.map(\.roundCall))
+                try toolRounds.record(completed: entries)
                 let resolution = try await resolveFunctionCalls(
                     functionCalls,
                     tools: requestContext.tools,
@@ -340,7 +342,7 @@ public struct GeminiLanguageModel: LanguageModel {
                     )
                 }
 
-                let generatedContent = try GeneratedContent(json: text)
+                let generatedContent = try responseSchema.content(json: text)
                 let content = try type.init(generatedContent)
                 return LanguageModelSession.Response(
                     content: content,
@@ -400,6 +402,8 @@ public struct GeminiLanguageModel: LanguageModel {
         let effectiveThinking = customOptions?.thinking ?? .disabled
         let effectiveServerTools = customOptions?.serverTools ?? []
         let effectiveJsonMode = customOptions?.jsonMode
+        // Gemini's response schemas can be objects, primitives, or arrays, but not unions.
+        let responseSchema = ProviderResponseSchema(schema, generating: type, wrapping: .unionRoots)
 
         var streamURL =
             baseURL
@@ -414,8 +418,8 @@ public struct GeminiLanguageModel: LanguageModel {
                 do {
                     let headers = buildHeaders()
                     var inFlightEntries: [Transcript.Entry] = []
-                    var state = StreamingResponseState<Content>()
-                    var toolRounds = ToolRoundLimit(provider: "Gemini")
+                    var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
+                    var toolRounds = ToolRoundLimit(provider: "Gemini", options: options)
                     while true {
                         try Task.checkCancellation()
                         let requestContext = session.resolvedRequestContext()
@@ -431,7 +435,7 @@ public struct GeminiLanguageModel: LanguageModel {
                             contents: requestTranscript.toGeminiContent(),
                             tools: geminiTools,
                             generating: type,
-                            schema: schema,
+                            schema: responseSchema.schema,
                             options: options,
                             thinking: effectiveThinking,
                             jsonMode: effectiveJsonMode
@@ -468,7 +472,7 @@ public struct GeminiLanguageModel: LanguageModel {
                         guard !functionCalls.isEmpty else { break }
                         try Task.checkCancellation()
                         let metadata = try textPartMetadata(parts, includeUnsignedText: true)
-                        try toolRounds.record(functionCalls.map(\.roundCall))
+                        try toolRounds.record(completed: state.entries)
                         switch try await resolveFunctionCalls(
                             functionCalls,
                             tools: requestContext.tools,
@@ -549,7 +553,8 @@ public struct GeminiLanguageModel: LanguageModel {
 }
 
 private func convertSchemaToGeminiFormat(_ schema: GenerationSchema) throws -> JSONSchema {
-    try schema.inlinedJSONSchema(omitAdditionalProperties: true)
+    // Gemini's schemas have no `const`.
+    try schema.inlinedJSONSchema(omitAdditionalProperties: true, constantsAsEnums: true)
 }
 
 private func createGenerateContentParams<Content: Generable>(
@@ -1182,11 +1187,5 @@ enum GeminiError: Error, CustomStringConvertible {
         case .noCandidate:
             return "No candidate in response"
         }
-    }
-}
-
-extension GeminiFunctionCall {
-    var roundCall: ToolRoundLimit.Call {
-        .init(name: name, arguments: args)
     }
 }

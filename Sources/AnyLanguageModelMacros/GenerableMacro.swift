@@ -19,7 +19,6 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
             let properties = extractGuidedProperties(from: structDecl)
 
             return [
-                generateRawContentProperty(),
                 generateMemberwiseInit(properties: properties, explicitNil: explicitNil),
                 generateInitFromGeneratedContent(structName: structName, properties: properties),
                 generateGeneratedContentProperty(
@@ -210,6 +209,11 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                             continue
                         }
 
+                        if isStringChoiceGuide(guideExpression) {
+                            constraints.stringGuides.append(guideExpression.trimmedDescription)
+                            continue
+                        }
+
                         if let functionCall = guideExpression.as(FunctionCallExprSyntax.self) {
                             applyConstraints(from: functionCall, into: &constraints)
                         } else if let memberAccess = guideExpression.as(MemberAccessExprSyntax.self),
@@ -275,6 +279,16 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         default:
             break
         }
+    }
+
+    /// Whether `expression` is a `.constant(_:)` or `.anyOf(_:)` string guide,
+    /// which is passed through to the generated schema as written.
+    private static func isStringChoiceGuide(_ expression: ExprSyntax) -> Bool {
+        guard let functionCall = expression.as(FunctionCallExprSyntax.self),
+            let memberAccess = functionCall.calledExpression.as(MemberAccessExprSyntax.self)
+        else { return false }
+        let name = memberAccess.declName.baseName.text
+        return name == "constant" || name == "anyOf"
     }
 
     private static func parsePatternFromExpression(_ expression: ExprSyntax) -> String? {
@@ -393,6 +407,10 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
             }
 
             return guides.isEmpty ? "[]" : "[\(guides.joined(separator: ", "))]"
+        }
+
+        if baseType == "String", !property.guide.constraints.stringGuides.isEmpty {
+            return "[\(property.guide.constraints.stringGuides.joined(separator: ", "))]"
         }
 
         return "[]"
@@ -534,74 +552,11 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         return "\(baseType).PartiallyGenerated"
     }
 
-    private static func getDefaultValue(for type: String) -> String {
-        let trimmedType = type.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if trimmedType.hasSuffix("?") {
-            return "nil"
-        }
-
-        if isDictionaryType(trimmedType) {
-            return "[:]"
-        }
-
-        if trimmedType.hasPrefix("[") && trimmedType.hasSuffix("]") {
-            return "[]"
-        }
-
-        switch trimmedType {
-        case "String":
-            return "\"\""
-        case "Int":
-            return "0"
-        case "Double", "Float":
-            return "0.0"
-        case "Bool":
-            return "false"
-        default:
-            return "nil"
-        }
-    }
-
-    private static func generatePropertyAssignment(for property: PropertyInfo) -> String {
-        let propertyName = property.name
-        let propertyType = property.type.trimmingCharacters(in: .whitespacesAndNewlines)
-        let defaultValue = getDefaultValue(for: propertyType)
-
-        switch propertyType {
-        case "String":
-            return
-                "self.\(propertyName) = (json[\"\(propertyName)\"] as? String) ?? \(defaultValue)"
-        case "Int":
-            return "self.\(propertyName) = (json[\"\(propertyName)\"] as? Int) ?? \(defaultValue)"
-        case "Double":
-            return
-                "self.\(propertyName) = (json[\"\(propertyName)\"] as? Double) ?? \(defaultValue)"
-        case "Float":
-            return
-                "self.\(propertyName) = Float((json[\"\(propertyName)\"] as? Double) ?? Double(\(defaultValue)))"
-        case "Bool":
-            return "self.\(propertyName) = (json[\"\(propertyName)\"] as? Bool) ?? \(defaultValue)"
-        default:
-            return "self.\(propertyName) = \(defaultValue)"
-        }
-    }
-
-    private static func generateRawContentProperty() -> DeclSyntax {
-        return DeclSyntax(
-            stringLiteral: """
-                private let _rawGeneratedContent: GeneratedContent
-                """
-        )
-    }
-
     private static func generateMemberwiseInit(properties: [PropertyInfo], explicitNil: Bool) -> DeclSyntax {
         if properties.isEmpty {
             return DeclSyntax(
                 stringLiteral: """
-                    nonisolated public init() {
-                        self._rawGeneratedContent = GeneratedContent(kind: .structure(properties: [:], orderedKeys: []))
-                    }
+                    nonisolated public init() {}
                     """
             )
         }
@@ -614,48 +569,10 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
             "self.\(prop.name) = \(prop.name)"
         }.joined(separator: "\n        ")
 
-        let propertyConversions = properties.map { prop in
-            let propName = prop.name
-            let propType = prop.type
-
-            if propType.hasSuffix("?") {
-                return optionalPropertyConversion(
-                    propertyName: propName,
-                    baseType: String(propType.dropLast()),
-                    explicitNil: explicitNil
-                )
-            } else if isDictionaryType(propType) {
-                return "properties[\"\(propName)\"] = \(propName).generatedContent"
-            } else if propType.hasPrefix("[") && propType.hasSuffix("]") {
-                return "properties[\"\(propName)\"] = GeneratedContent(elements: \(propName))"
-            } else {
-                switch propType {
-                case "String":
-                    return "properties[\"\(propName)\"] = GeneratedContent(\(propName))"
-                case "Int", "Double", "Float", "Bool", "Decimal":
-                    return "properties[\"\(propName)\"] = \(propName).generatedContent"
-                default:
-                    return "properties[\"\(propName)\"] = \(propName).generatedContent"
-                }
-            }
-        }.joined(separator: "\n        ")
-
-        let orderedKeys = properties.map { "\"\($0.name)\"" }.joined(separator: ", ")
-
         return DeclSyntax(
             stringLiteral: """
                 nonisolated public init(\(parameters)) {
                     \(assignments)
-                    
-                    var properties: [String: GeneratedContent] = [:]
-                    \(propertyConversions)
-                    
-                    self._rawGeneratedContent = GeneratedContent(
-                        kind: .structure(
-                            properties: properties,
-                            orderedKeys: [\(orderedKeys)].filter { properties[$0] != nil }
-                        )
-                    )
                 }
                 """
         )
@@ -673,8 +590,6 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
             return DeclSyntax(
                 stringLiteral: """
                     nonisolated public init(_ generatedContent: GeneratedContent) throws {
-                        self._rawGeneratedContent = generatedContent
-
                         guard case .structure = generatedContent.kind else {
                             throw DecodingError.typeMismatch(
                                 \(structName).self,
@@ -688,9 +603,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
             return DeclSyntax(
                 stringLiteral: """
                     nonisolated public init(_ generatedContent: GeneratedContent) throws {
-                        self._rawGeneratedContent = generatedContent
-
-                        guard case .structure(let properties, _) = generatedContent.kind else {
+                        guard case .structure = generatedContent.kind else {
                             throw DecodingError.typeMismatch(
                                 \(structName).self,
                                 DecodingError.Context(codingPath: [], debugDescription: "Expected structure for \(structName)")
@@ -753,97 +666,20 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         }
     }
 
+    /// Reads a property as Foundation Models does: a required property that's missing throws,
+    /// and an optional one that's missing or `null` is `nil`.
     private static func generatePropertyExtraction(propertyName: String, propertyType: String)
         -> String
     {
-        switch propertyType {
-        case "String":
+        if propertyType.hasSuffix("?") {
+            let baseType = String(propertyType.dropLast())
             return """
-                self.\(propertyName) = try properties["\(propertyName)"]?.value(String.self) ?? ""
+                self.\(propertyName) = try generatedContent.value(\(baseType)?.self, forProperty: "\(propertyName)")
                 """
-        case "Int":
-            return """
-                self.\(propertyName) = try properties["\(propertyName)"]?.value(Int.self) ?? 0
-                """
-        case "Double":
-            return """
-                self.\(propertyName) = try properties["\(propertyName)"]?.value(Double.self) ?? 0.0
-                """
-        case "Float":
-            return """
-                self.\(propertyName) = try properties["\(propertyName)"]?.value(Float.self) ?? 0.0
-                """
-        case "Bool":
-            return """
-                self.\(propertyName) = try properties["\(propertyName)"]?.value(Bool.self) ?? false
-                """
-        default:
-            let isOptional = propertyType.hasSuffix("?")
-            let isDictionary = isDictionaryType(
-                propertyType.replacingOccurrences(of: "?", with: "")
-            )
-            let isArray =
-                !isDictionary && propertyType.hasPrefix("[") && propertyType.hasSuffix("]")
-
-            if isOptional {
-                let baseType = propertyType.replacingOccurrences(of: "?", with: "")
-
-                if baseType == "Int" || baseType == "String" || baseType == "Double"
-                    || baseType == "Float" || baseType == "Bool"
-                {
-                    return """
-                        if let value = properties["\(propertyName)"] {
-                            switch value.kind {
-                            case .null:
-                                self.\(propertyName) = nil
-                            default:
-                                self.\(propertyName) = try value.value(\(baseType).self)
-                            }
-                        } else {
-                            self.\(propertyName) = nil
-                        }
-                        """
-                } else {
-                    return """
-                        if let value = properties["\(propertyName)"] {
-                            switch value.kind {
-                            case .null:
-                                self.\(propertyName) = nil
-                            default:
-                                self.\(propertyName) = try \(baseType)(value)
-                            }
-                        } else {
-                            self.\(propertyName) = nil
-                        }
-                        """
-                }
-
-            } else if isDictionary {
-                return """
-                    if let value = properties["\(propertyName)"] {
-                        self.\(propertyName) = try \(propertyType)(value)
-                    } else {
-                        self.\(propertyName) = [:]
-                    }
-                    """
-            } else if isArray {
-                return """
-                    if let value = properties["\(propertyName)"] {
-                        self.\(propertyName) = try \(propertyType)(value)
-                    } else {
-                        self.\(propertyName) = []
-                    }
-                    """
-            } else {
-                return """
-                    if let value = properties["\(propertyName)"] {
-                        self.\(propertyName) = try \(propertyType)(value)
-                    } else {
-                        self.\(propertyName) = try \(propertyType)(GeneratedContent("{}"))
-                    }
-                    """
-            }
         }
+        return """
+            self.\(propertyName) = try generatedContent.value(\(propertyType).self, forProperty: "\(propertyName)")
+            """
     }
 
     private static func generateGeneratedContentProperty(
@@ -951,7 +787,7 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         return DeclSyntax(
             stringLiteral: """
                 nonisolated public func asPartiallyGenerated() -> PartiallyGenerated {
-                    return try! PartiallyGenerated(_rawGeneratedContent)
+                    return try! PartiallyGenerated(generatedContent)
                 }
                 """
         )
@@ -1070,68 +906,31 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         let hasAnyAssociatedValues = cases.contains { $0.hasAssociatedValues }
 
         if hasAnyAssociatedValues {
+            // Each case is an object whose `type` names it, with a property for each value,
+            // as Foundation Models generates it.
             let switchCases = cases.map { enumCase in
-                if enumCase.associatedValues.isEmpty {
-                    return """
-                        case "\(enumCase.name)":
-                            self = .\(enumCase.name)
-                        """
-                } else if enumCase.isSingleUnlabeledValue {
-                    let valueType = enumCase.associatedValues[0].type
-                    return generateSingleValueCase(caseName: enumCase.name, valueType: valueType)
-                } else {
-                    return generateMultipleValueCase(
-                        caseName: enumCase.name,
-                        associatedValues: enumCase.associatedValues
-                    )
+                let arguments = enumCase.payload.map { value in
+                    let read = "try generatedContent.value(\(value.type).self, forProperty: \"\(value.property)\")"
+                    return value.label.map { "\($0): \(read)" } ?? read
                 }
+                let construction =
+                    arguments.isEmpty ? ".\(enumCase.name)" : ".\(enumCase.name)(\(arguments.joined(separator: ", ")))"
+                return """
+                    case "\(enumCase.name)":
+                        self = \(construction)
+                    """
             }.joined(separator: "\n                ")
 
             return DeclSyntax(
                 stringLiteral: """
                     nonisolated public init(_ generatedContent: GeneratedContent) throws {
-                        do {
-                            guard case .structure(let properties, _) = generatedContent.kind else {
-                                throw DecodingError.typeMismatch(
-                                    \(enumName).self,
-                                    DecodingError.Context(codingPath: [], debugDescription: "Expected structure for enum \(enumName)")
-                                )
-                            }
-
-                            guard case .string(let caseValue) = properties["case"]?.kind else {
-                                struct Key: CodingKey {
-                                    var stringValue: String
-                                    var intValue: Int? { nil }
-                                    init(stringValue: String) { self.stringValue = stringValue }
-                                    init?(intValue: Int) { nil }
-                                }
-                                throw DecodingError.keyNotFound(
-                                    Key(stringValue: "case"),
-                                    DecodingError.Context(codingPath: [], debugDescription: "Missing 'case' property in enum data for \(enumName)")
-                                )
-                            }
-
-                            let valueContent = properties["value"]
-
-                            switch caseValue {
-                            \(switchCases)
-                            default:
-                                throw DecodingError.dataCorrupted(
-                                    DecodingError.Context(codingPath: [], debugDescription: "Invalid enum case '\\(caseValue)' for \(enumName). Valid cases: [\(cases.map { $0.name }.joined(separator: ", "))]")
-                                )
-                            }
-                        } catch {
-                            guard case .string(let value) = generatedContent.kind else {
-                                throw error
-                            }
-                            let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                            switch trimmedValue {
-                            \(cases.filter { !$0.hasAssociatedValues }.map { "case \"\($0.name)\": self = .\($0.name)" }.joined(separator: "\n                    "))
-                            default:
-                                throw DecodingError.dataCorrupted(
-                                    DecodingError.Context(codingPath: [], debugDescription: "Invalid enum case '\\(trimmedValue)' for \(enumName). Valid cases: [\(cases.map { $0.name }.joined(separator: ", "))]")
-                                )
-                            }
+                        let type = try generatedContent.value(String.self, forProperty: "type")
+                        switch type {
+                        \(switchCases)
+                        default:
+                            throw DecodingError.dataCorrupted(
+                                DecodingError.Context(codingPath: [], debugDescription: "Invalid enum case '\\(type)' for \(enumName). Valid cases: [\(cases.map { $0.name }.joined(separator: ", "))]")
+                            )
                         }
                     }
                     """
@@ -1165,116 +964,6 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         }
     }
 
-    private static func generateSingleValueCase(caseName: String, valueType: String) -> String {
-        switch valueType {
-        case "String":
-            return """
-                case "\(caseName)":
-                    if let valueContent = valueContent,
-                       case .string(let stringValue) = valueContent.kind {
-                        self = .\(caseName)(stringValue)
-                    } else {
-                        self = .\(caseName)("")
-                    }
-                """
-        case "Int":
-            return """
-                case "\(caseName)":
-                    if let valueContent = valueContent {
-                        let intValue = try valueContent.value(Int.self)
-                        self = .\(caseName)(intValue)
-                    } else {
-                        self = .\(caseName)(0)
-                    }
-                """
-        case "Double":
-            return """
-                case "\(caseName)":
-                    if let valueContent = valueContent {
-                        let doubleValue = try valueContent.value(Double.self)
-                        self = .\(caseName)(doubleValue)
-                    } else {
-                        self = .\(caseName)(0.0)
-                    }
-                """
-        case "Bool":
-            return """
-                case "\(caseName)":
-                    if let valueContent = valueContent {
-                        let boolValue = try valueContent.value(Bool.self)
-                        self = .\(caseName)(boolValue)
-                    } else {
-                        self = .\(caseName)(false)
-                    }
-                """
-        default:
-            return """
-                case "\(caseName)":
-                    if let valueContent = valueContent {
-                        let associatedValue = try \(valueType)(valueContent)
-                        self = .\(caseName)(associatedValue)
-                    } else {
-                        throw DecodingError.valueNotFound(
-                            \(valueType).self,
-                            DecodingError.Context(codingPath: [], debugDescription: "Missing value for enum case '\(caseName)' with associated type \(valueType)")
-                        )
-                    }
-                """
-        }
-    }
-
-    private static func generateMultipleValueCase(
-        caseName: String,
-        associatedValues: [(label: String?, type: String)]
-    ) -> String {
-        let valueExtractions = associatedValues.enumerated().map { index, assocValue in
-            let label = assocValue.label ?? "param\(index)"
-            let type = assocValue.type
-
-            switch type {
-            case "String":
-                return "let \(label) = try valueProperties[\"\(label)\"]?.value(String.self) ?? \"\""
-            case "Int":
-                return "let \(label) = try valueProperties[\"\(label)\"]?.value(Int.self) ?? 0"
-            case "Double":
-                return "let \(label) = try valueProperties[\"\(label)\"]?.value(Double.self) ?? 0.0"
-            case "Bool":
-                return "let \(label) = try valueProperties[\"\(label)\"]?.value(Bool.self) ?? false"
-            default:
-                return
-                    "let \(label) = try \(type)(valueProperties[\"\(label)\"] ?? GeneratedContent(\"{}\"))"
-            }
-        }.joined(separator: "\n                    ")
-
-        let parameterList = associatedValues.enumerated().map { index, assocValue in
-            let label = assocValue.label ?? "param\(index)"
-            if assocValue.label != nil {
-                return "\(label): \(label)"
-            } else {
-                return label
-            }
-        }.joined(separator: ", ")
-
-        return """
-            case "\(caseName)":
-                if let valueContent = valueContent {
-                    guard case .structure(let valueProperties, _) = valueContent.kind else {
-                        throw DecodingError.typeMismatch(
-                            [String: Any].self,
-                            DecodingError.Context(codingPath: [], debugDescription: "Expected structure for enum case '\(caseName)' associated values")
-                        )
-                    }
-                    \(valueExtractions)
-                    self = .\(caseName)(\(parameterList))
-                } else {
-                    throw DecodingError.valueNotFound(
-                        [String: Any].self,
-                        DecodingError.Context(codingPath: [], debugDescription: "Missing value data for enum case '\(caseName)' with associated values")
-                    )
-                }
-            """
-    }
-
     private static func generateEnumGeneratedContentProperty(
         enumName: String,
         description: String?,
@@ -1284,28 +973,21 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
 
         if hasAnyAssociatedValues {
             let switchCases = cases.map { enumCase in
-                if enumCase.associatedValues.isEmpty {
-                    return """
-                        case .\(enumCase.name):
-                            return GeneratedContent(properties: [
-                                "case": GeneratedContent("\(enumCase.name)"),
-                                "value": GeneratedContent("")
-                            ])
-                        """
-                } else if enumCase.isSingleUnlabeledValue {
-                    return """
-                        case .\\(enumCase.name)(let value):
-                            return GeneratedContent(properties: [
-                                "case": GeneratedContent("\\(enumCase.name)"),
-                                "value": GeneratedContent("\\\\(value)")
-                            ])
-                        """
-                } else {
-                    return generateMultipleValueSerialization(
-                        caseName: enumCase.name,
-                        associatedValues: enumCase.associatedValues
-                    )
-                }
+                let payload = enumCase.payload
+                let bindings = payload.indices.map { "let value\($0)" }.joined(separator: ", ")
+                let pattern = payload.isEmpty ? ".\(enumCase.name)" : ".\(enumCase.name)(\(bindings))"
+                // Like Foundation Models, write an optional value that's nil as null,
+                // whatever the spelling of its type.
+                let assignments = payload.enumerated().map { index, value in
+                    "properties[\"\(value.property)\"] = value\(index).generatedContent"
+                }.joined(separator: "\n            ")
+                let keys = (["type"] + payload.map(\.property)).map { "\"\($0)\"" }.joined(separator: ", ")
+                return """
+                    case \(pattern):
+                        \(payload.isEmpty ? "let" : "var") properties: [String: GeneratedContent] = ["type": GeneratedContent("\(enumCase.name)")]
+                        \(assignments)
+                        return GeneratedContent(kind: .structure(properties: properties, orderedKeys: [\(keys)]))
+                    """
             }.joined(separator: "\n            ")
 
             return DeclSyntax(
@@ -1334,61 +1016,6 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         }
     }
 
-    private static func generateSingleValueSerialization(caseName: String, valueType: String)
-        -> String
-    {
-        switch valueType {
-        case "String", "Int", "Double", "Bool":
-            return """
-                case .\(caseName)(let value):
-                    return GeneratedContent(properties: [
-                        "case": GeneratedContent("\(caseName)"),
-                        "value": GeneratedContent("\\(value)")
-                    ])
-                """
-        default:
-            return """
-                case .\(caseName)(let value):
-                    return GeneratedContent(properties: [
-                        "case": GeneratedContent("\(caseName)"),
-                        "value": value.generatedContent
-                    ])
-                """
-        }
-    }
-
-    private static func generateMultipleValueSerialization(
-        caseName: String,
-        associatedValues: [(label: String?, type: String)]
-    ) -> String {
-        let parameterList = associatedValues.enumerated().map { index, assocValue in
-            let label = assocValue.label ?? "param\(index)"
-            return "let \(label)"
-        }.joined(separator: ", ")
-
-        let propertyMappings = associatedValues.enumerated().map { index, assocValue in
-            let label = assocValue.label ?? "param\(index)"
-            let type = assocValue.type
-
-            switch type {
-            case "String", "Int", "Double", "Bool":
-                return "\"\(label)\": GeneratedContent(\"\\(\(label))\")"
-            default:
-                return "\"\(label)\": \(label).generatedContent"
-            }
-        }.joined(separator: ",\n                        ")
-
-        return """
-            case .\(caseName)(\(parameterList)):
-                return GeneratedContent(properties: [
-                    "case": GeneratedContent("\(caseName)"),
-                    "value": GeneratedContent(properties: [
-                        \(propertyMappings)
-                    ])
-                ])
-            """
-    }
-
     private static func generateEnumFromGeneratedContentMethod(enumName: String) -> DeclSyntax {
         return DeclSyntax(
             stringLiteral: """
@@ -1407,23 +1034,12 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
         let hasAnyAssociatedValues = cases.contains { $0.hasAssociatedValues }
 
         if hasAnyAssociatedValues {
-
-            let caseProperty = """
-                GenerationSchema.Property(
-                                        name: "case",
-                                        description: "Enum case identifier",
-                                        type: String.self,
-                                        guides: []
-                                    )
-                """
-            let valueProperty = """
-                GenerationSchema.Property(
-                                        name: "value",
-                                        description: "Associated value data",
-                                        type: String.self,
-                                        guides: []
-                                    )
-                """
+            let caseSchemas = cases.map { enumCase in
+                let properties = enumCase.payload.map { value in
+                    "GenerationSchema.Property(name: \"\(value.property)\", type: \(value.type).self)"
+                }.joined(separator: ", ")
+                return "(name: \"\(enumCase.name)\", properties: [\(properties)])"
+            }.joined(separator: ",\n                    ")
 
             return DeclSyntax(
                 stringLiteral: """
@@ -1431,9 +1047,8 @@ public struct GenerableMacro: MemberMacro, ExtensionMacro {
                         return GenerationSchema(
                             type: Self.self,
                             description: \(description.map { "\"\($0)\"" } ?? "\"Generated \(enumName)\""),
-                            properties: [
-                                \(caseProperty),
-                                \(valueProperty)
+                            cases: [
+                                \(caseSchemas)
                             ]
                         )
                     }
@@ -1490,13 +1105,17 @@ private struct EnumCaseInfo {
         !associatedValues.isEmpty
     }
 
-    var isSingleUnlabeledValue: Bool {
-        associatedValues.count == 1 && associatedValues[0].label == nil
-    }
-
-    var isMultipleLabeledValues: Bool {
-        associatedValues.count > 1
-            || (associatedValues.count == 1 && associatedValues[0].label != nil)
+    /// Each value with the property it's generated as: its label, or `value`, `value1` and so on
+    /// for an unlabeled one, as Foundation Models names them.
+    ///
+    /// The generated code doesn't depend on whether a value's type is optional:
+    /// overload resolution makes an optional value's property optional in the schema,
+    /// and reads a missing or `null` property as `nil`.
+    /// That covers a spelling the macro can't resolve, like a type alias.
+    var payload: [(label: String?, property: String, type: String)] {
+        associatedValues.enumerated().map { index, value in
+            (value.label, value.label ?? (index == 0 ? "value" : "value\(index)"), value.type)
+        }
     }
 }
 
@@ -1511,6 +1130,7 @@ private struct Constraints {
     var minimum: Double?
     var maximum: Double?
     var pattern: String?
+    var stringGuides: [String] = []
 }
 
 private struct PropertyInfo {

@@ -662,7 +662,7 @@ import Foundation
                 self.definitions = try tools.filter(\.includesSchemaInInstructions).map { tool in
                     let schema = tool.parameters.withResolvedRoot() ?? tool.parameters
                     let data = try JSONEncoder().encode(schema)
-                    let parameters = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    let parameters = try JSONDecoder().decode(JSONValue.self, from: data).objectValue
                     return LlamaToolDefinition(
                         name: tool.name,
                         description: tool.description,
@@ -680,24 +680,6 @@ import Foundation
         private enum ToolResolutionOutcome {
             case stop(calls: [Transcript.ToolCall])
             case invocations([ToolInvocationResult])
-        }
-
-        private static func maxToolIterationsExceededError(limit: Int) -> LanguageModelSession.GenerationError {
-            .decodingFailure(
-                .init(
-                    debugDescription:
-                        "Exceeded maximum tool iterations (\(limit)) while processing Llama tool calls."
-                )
-            )
-        }
-
-        private static func repeatedToolCallLoopError() -> LanguageModelSession.GenerationError {
-            .decodingFailure(
-                .init(
-                    debugDescription:
-                        "Detected repeated Llama tool-call signature and aborted to avoid an infinite tool loop."
-                )
-            )
         }
 
         private func currentToolCallFormat() -> LlamaToolCallFormat {
@@ -868,9 +850,7 @@ import Foundation
             if type == String.self {
                 let maxTokens = runtimeOptions.maximumResponseTokens ?? 100
                 let outputFormat = currentToolCallFormat()
-                let maxToolIterations = 8
-                var toolIteration = 0
-                var previousToolCallSignature: String?
+                var toolRounds = ToolRoundLimit(provider: "Llama", options: options)
                 var allEntries: [Transcript.Entry] = []
                 var text = ""
                 var usage = LanguageModelSession.Usage.zero
@@ -948,22 +928,7 @@ import Foundation
                         break generationLoop
                     }
 
-                    toolIteration += 1
-                    if toolIteration > maxToolIterations {
-                        let unresolved = try makeTranscriptToolCalls(from: parsedCalls)
-                        allEntries.append(.toolCalls(Transcript.ToolCalls(unresolved)))
-                        throw Self.maxToolIterationsExceededError(limit: maxToolIterations)
-                    }
-                    let signature =
-                        parsedCalls
-                        .map { "\($0.name):\($0.argumentsJSON)" }
-                        .joined(separator: "|")
-                    if signature == previousToolCallSignature {
-                        let unresolved = try makeTranscriptToolCalls(from: parsedCalls)
-                        allEntries.append(.toolCalls(Transcript.ToolCalls(unresolved)))
-                        throw Self.repeatedToolCallLoopError()
-                    }
-                    previousToolCallSignature = signature
+                    try toolRounds.record(completed: allEntries)
 
                     let resolution = try await resolveToolCalls(
                         parsedCalls,
@@ -1118,9 +1083,7 @@ import Foundation
                             let runtimeOptions = resolvedOptions(from: options)
                             let maxTokens = runtimeOptions.maximumResponseTokens ?? 100
                             let outputFormat = self.currentToolCallFormat()
-                            let maxToolIterations = 8
-                            var toolIteration = 0
-                            var previousToolCallSignature: String?
+                            var toolRounds = ToolRoundLimit(provider: "Llama", options: options)
                             var accumulatedEntries: [Transcript.Entry] = []
                             var emittedBase = ""
                             var usage = LanguageModelSession.Usage.zero
@@ -1227,22 +1190,7 @@ import Foundation
                                     break generationLoop
                                 }
 
-                                toolIteration += 1
-                                if toolIteration > maxToolIterations {
-                                    let unresolved = try self.makeTranscriptToolCalls(from: parsedCalls)
-                                    accumulatedEntries.append(.toolCalls(Transcript.ToolCalls(unresolved)))
-                                    throw Self.maxToolIterationsExceededError(limit: maxToolIterations)
-                                }
-                                let signature =
-                                    parsedCalls
-                                    .map { "\($0.name):\($0.argumentsJSON)" }
-                                    .joined(separator: "|")
-                                if signature == previousToolCallSignature {
-                                    let unresolved = try self.makeTranscriptToolCalls(from: parsedCalls)
-                                    accumulatedEntries.append(.toolCalls(Transcript.ToolCalls(unresolved)))
-                                    throw Self.repeatedToolCallLoopError()
-                                }
-                                previousToolCallSignature = signature
+                                try toolRounds.record(completed: accumulatedEntries)
 
                                 let resolution = try await self.resolveToolCalls(
                                     parsedCalls,
@@ -1484,7 +1432,7 @@ import Foundation
             {
                 header += ". Expected value: \(constString)"
             } else if let enumValues = jsonSchema.enum, !enumValues.isEmpty,
-                let data = try? encoder.encode(JSONValue.array(enumValues)),
+                let data = try? encoder.encode(enumValues),
                 let enumString = String(data: data, encoding: .utf8)
             {
                 header += ". Allowed values: \(enumString)"

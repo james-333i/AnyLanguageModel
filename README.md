@@ -97,7 +97,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "0.16.0")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.0.0")
 ]
 ```
 
@@ -125,7 +125,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "0.16.0",
+        from: "1.0.0",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -142,7 +142,7 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "0.16.0",
+>         from: "1.0.0",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
 >     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"), // CoreML
@@ -382,6 +382,34 @@ pass the model's multimodal projector with `mmprojPath:`.
 > Image inputs are an AnyLanguageModel extension.
 > See [Differences from Foundation Models](#differences-from-foundation-models).
 
+### Prompt attachments
+
+Image attachments use the Foundation Models 27 prompt construction syntax:
+
+```swift
+let prompt = Prompt {
+    "Describe this image"
+    Attachment(imageURL: fileURL)
+}
+```
+
+On Apple platforms, `Attachment(CGImage, orientation:)` retains typed image
+content and orientation. Prompt builders preserve the order of text and images,
+and the OS 26 compatibility transcript continues to store images using its
+existing `Transcript.Segment.image` Codable representation.
+
+`SystemLanguageModel` and `FoundationLanguageModel` bridge prompt attachments
+to Foundation Models only in apps built with Swift 6.4 or later
+that run on macOS, iOS, or visionOS 27 or later.
+On earlier runtimes, and on tvOS and watchOS,
+they throw an error when a prompt has an attachment.
+The system bridge requires local file URLs; other provider adapters retain URL
+images in their existing transcript representation.
+
+This first compatibility surface covers prompt `CGImage` and `imageURL`
+attachments. Tool outputs, instruction attachments, labels, `CIImage`, pixel
+buffers, and newer data attachments remain outside this change.
+
 ### Tool Calling
 
 Tool calling is supported by all providers.
@@ -486,6 +514,39 @@ but never become part of the session's transcript.
 > that run on OS 27 or later, and not on tvOS.
 > Otherwise, it throws `SystemLanguageModel.Error.dynamicInstructionsUnavailable`
 > for a session with dynamic instructions.
+
+### Foundation Models 27 request options
+
+`GenerationOptions` has the Foundation Models 27 names
+`samplingMode` and `init(samplingMode:temperature:maximumResponseTokens:)`,
+which Foundation Models back-deploys to OS 26.
+The older `sampling` and `init(sampling:temperature:maximumResponseTokens:)`
+remain available.
+`GenerationOptions` also has a `toolCallingMode`,
+and `ContextOptions` holds the schema-in-prompt and reasoning-level settings
+from Foundation Models 27:
+
+```swift
+let options = GenerationOptions(
+    samplingMode: .greedy,
+    toolCallingMode: .required
+)
+let context = ContextOptions(
+    includeSchemaInPrompt: true,
+    reasoningLevel: .moderate
+)
+```
+
+Only the models that run through Foundation Models use `toolCallingMode`.
+`SystemLanguageModel`, `PrivateCloudComputeLanguageModel`, and `FoundationLanguageModel`
+pass it to Foundation Models
+in apps built with Swift 6.4 or later that run on OS 27 or later,
+and not on tvOS.
+Other providers ignore it.
+A transcript keeps the tool-calling mode of each prompt.
+
+No AnyLanguageModel API accepts `ContextOptions` yet,
+so creating one has no effect on a request.
 
 ### Reasoning in the transcript
 
@@ -611,8 +672,8 @@ say which API they follow.
   described in that provider's section under [Providers](#providers).
 - `respond(to:images:)`, `Transcript.ImageSegment`, and `Transcript.Segment.image`:
   [image inputs](#image-inputs).
-  Foundation Models 27 adds prompt attachments,
-  and AnyLanguageModel 2.0 will change to match them.
+  Foundation Models 27-style [prompt attachments](#prompt-attachments) are also
+  available for ordered text and image prompt construction.
 - `ToolExecutionDelegate`, `ToolExecutionDecision`, and `toolExecutionDelegate`:
   [observing and controlling tool calls](#tool-calling).
 - `transcriptErrorHandlingPolicy` and `waitForResponseCompletion()`:
@@ -625,6 +686,9 @@ say which API they follow.
   which follows the Foundation Models 27 API.
 - `DynamicInstructions`, its builder, and `LanguageModelSession.init(model:dynamicInstructions:history:)`:
   [dynamic instructions](#dynamic-instructions),
+  which follow the Foundation Models 27 API.
+- `ContextOptions`, `GenerationOptions.ToolCallingMode`, and `GenerationOptions.toolCallingMode`:
+  [request options](#foundation-models-27-request-options),
   which follow the Foundation Models 27 API.
 - `Transcript.Entry.reasoning` and `Transcript.Reasoning`:
   [reasoning in the transcript](#reasoning-in-the-transcript),
@@ -645,7 +709,7 @@ say which API they follow.
 ### Behavior differences
 
 - A session adds the prompt to its transcript before the model responds,
-  as a single text segment.
+  preserving its text and image segment order.
 - A structured response is recorded in the transcript as JSON text,
   not as a structured segment.
 - A session created from a transcript restores `instructions`
@@ -745,7 +809,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "0.16.0",
+    from: "1.0.0",
     traits: ["CoreML"]
 )
 ```
@@ -842,7 +906,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "0.16.0",
+    from: "1.0.0",
     traits: ["MLX"]
 )
 ```
@@ -866,7 +930,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "0.16.0",
+    from: "1.0.0",
     traits: ["Llama"]
 )
 ```
