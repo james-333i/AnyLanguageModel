@@ -1,5 +1,9 @@
 import EventSource
 import Foundation
+import HTTPTypes
+#if !os(WASI)
+    import HTTPTypesFoundation
+#endif
 import JSONSchema
 import OrderedCollections
 
@@ -7,7 +11,7 @@ import OrderedCollections
     import FoundationNetworking
 #endif
 
-public struct GeminiLanguageModel: LanguageModel {
+public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     public typealias UnavailableReason = Never
 
     public static let defaultBaseURL = URL(string: "https://generativelanguage.googleapis.com")!
@@ -147,7 +151,12 @@ public struct GeminiLanguageModel: LanguageModel {
 
     public let model: String
 
-    private let httpSession: HTTPSession
+    /// How long to wait for a streamed response to start. With URLSession, it's how long to
+    /// wait for each part of the response, so it applies while the response streams too.
+    public let responseStartTimeout: Duration?
+
+    private let transport: any HTTPTransport
+    let profileRequestIdentity = UUID()
 
     /// Creates a new Gemini language model.
     ///
@@ -156,13 +165,18 @@ public struct GeminiLanguageModel: LanguageModel {
     ///   - tokenProvider: A closure that provides the API key.
     ///   - apiVersion: The API version to use.
     ///   - model: The model identifier.
-    ///   - session: The HTTP session or client used for network requests.
+    ///   - responseStartTimeout: How long to wait for a streamed response to start, or `nil`, the
+    ///     default, for the transport to decide: a URL session waits as its configuration says, and
+    ///     AsyncHTTPClient up to 180 seconds. On Linux, a URL session waits whole seconds, so it
+    ///     rounds up to the next one.
+    ///   - transport: How it sends its requests: by default ``makeDefaultTransport()``.
     public init(
         baseURL: URL = defaultBaseURL,
         apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
         apiVersion: String = defaultAPIVersion,
         model: String,
-        session: HTTPSession = makeDefaultSession(),
+        responseStartTimeout: Duration? = nil,
+        transport: any HTTPTransport = makeDefaultTransport(),
     ) {
         var baseURL = baseURL
         if !baseURL.path.hasSuffix("/") {
@@ -173,7 +187,20 @@ public struct GeminiLanguageModel: LanguageModel {
         self.tokenProvider = tokenProvider
         self.apiVersion = apiVersion
         self.model = model
-        self.httpSession = session
+        self.responseStartTimeout = responseStartTimeout
+        self.transport = transport
+    }
+
+    /// Creates a model that sends its requests with `session`.
+    @available(*, deprecated, renamed: "init(baseURL:apiKey:apiVersion:model:transport:)")
+    public init(
+        baseURL: URL = defaultBaseURL,
+        apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
+        apiVersion: String = defaultAPIVersion,
+        model: String,
+        session: HTTPSession
+    ) {
+        self.init(baseURL: baseURL, apiKey: tokenProvider(), apiVersion: apiVersion, model: model, transport: session)
     }
 
     public func respond<Content>(
@@ -218,11 +245,6 @@ public struct GeminiLanguageModel: LanguageModel {
         includeSchemaInPrompt: Bool,
         options: GenerationOptions
     ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
-        // Extract effective configuration from custom options or fall back to model defaults
-        let customOptions = options[custom: GeminiLanguageModel.self]
-        let effectiveThinking = customOptions?.thinking ?? .disabled
-        let effectiveServerTools = customOptions?.serverTools ?? []
-        let effectiveJsonMode = customOptions?.jsonMode
         // Gemini's response schemas can be objects, primitives, or arrays, but not unions.
         let responseSchema = ProviderResponseSchema(schema, generating: type, wrapping: .unionRoots)
 
@@ -232,43 +254,65 @@ public struct GeminiLanguageModel: LanguageModel {
             .appendingPathComponent("models/\(model):generateContent")
         let headers = buildHeaders()
 
-        var inFlightEntries: [Transcript.Entry] = []
-
-        // The entries this call adds, which is what the response reports. `inFlightEntries`
-        // preserves tool rounds while each iteration rebuilds the request from a fresh context.
+        // The entries this call adds, which is what the response reports.
+        // They preserve tool rounds while each iteration rebuilds the request from a fresh context.
         var entries: [Transcript.Entry] = []
-        var usage = ReportedUsage()
+        var usage = RequestsUsage()
         // The text of earlier tool rounds, which string responses include.
         var earlierText = ""
 
-        var toolRounds = ToolRoundLimit(provider: "Gemini", options: options)
+        let toolRounds = session.toolRoundLimit(for: "Gemini", options: options)
         // Multi-turn conversation loop for tool calling
         while true {
-            let requestContext = session.resolvedRequestContext()
+            let requestContext = try await session.resolvedRequestContext(
+                including: session.usesDynamicProfile ? entries : [],
+                options: options
+            )
+            if let continuation = try await session.profileContinuationResponse(
+                ifSelectedModelDiffersFrom: profileRequestIdentity,
+                requestContext: requestContext,
+                prompt: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                prefixEntries: entries,
+                prefixUsage: usage.total,
+                prefixText: earlierText
+            ) {
+                return continuation
+            }
+            let schemaInstructions = session.schemaInstructions(
+                for: requestContext,
+                generating: type,
+                schema: responseSchema.schema,
+                includeSchemaInPrompt: includeSchemaInPrompt
+            )
+            let customOptions = requestContext.options[custom: GeminiLanguageModel.self]
+            let effectiveThinking = customOptions?.thinking ?? .disabled
+            let effectiveServerTools = customOptions?.serverTools ?? []
+            let effectiveJsonMode = customOptions?.jsonMode
             let geminiTools = try buildTools(
                 from: requestContext.tools,
                 serverTools: effectiveServerTools
             )
-            var requestTranscript = requestContext.transcript
-            for entry in inFlightEntries {
-                requestTranscript.append(entry)
-            }
             let params = try createGenerateContentParams(
-                contents: requestTranscript.toGeminiContent(),
+                contents: try geminiContents(
+                    from: requestContext,
+                    saying: schemaInstructions,
+                    continuing: entries
+                ),
                 tools: geminiTools,
                 generating: type,
                 schema: responseSchema.schema,
-                options: options,
+                options: requestContext.options,
                 thinking: effectiveThinking,
                 jsonMode: effectiveJsonMode
             )
 
             let body = try JSONEncoder().encode(params)
 
-            let response: GeminiGenerateContentResponse = try await httpSession.fetch(
-                .post,
-                url: url,
-                headers: headers,
+            let response: GeminiGenerateContentResponse = try await transport.fetch(
+                HTTPRequest(method: .post, url: url, headerFields: headers),
                 body: body
             )
 
@@ -290,37 +334,28 @@ public struct GeminiLanguageModel: LanguageModel {
 
             if !functionCalls.isEmpty {
                 // Resolve function calls
-                try toolRounds.record(completed: entries)
-                let resolution = try await resolveFunctionCalls(
+                try session.recordToolRound(toolRounds, completed: entries)
+                let (callsEntry, resolution) = try await resolveFunctionCalls(
                     functionCalls,
-                    tools: requestContext.tools,
+                    requestContext: requestContext,
+                    currentRoundEntries: entries,
+                    providerMetadata: providerMetadata,
                     session: session
                 )
                 switch resolution {
-                case .stop(let calls):
-                    if !calls.isEmpty {
-                        entries.append(.toolCalls(Transcript.ToolCalls(calls, providerMetadata: providerMetadata)))
-                    }
-                    let empty = try emptyResponseContent(for: type)
-                    return LanguageModelSession.Response(
-                        content: empty.content,
-                        rawContent: empty.rawContent,
-                        transcriptEntries: ArraySlice(entries),
-                        usage: usage.value
+                case .stop:
+                    entries.append(.toolCalls(callsEntry))
+                    return try stoppedResponse(
+                        generating: type,
+                        provider: "Gemini",
+                        transcriptEntries: entries,
+                        requests: usage,
+                        providerMetadata: stoppedResponseContentMetadata
                     )
                 case .invocations(let invocations):
-                    if !invocations.isEmpty {
-                        let calls = Transcript.Entry.toolCalls(
-                            Transcript.ToolCalls(invocations.map(\.call), providerMetadata: providerMetadata)
-                        )
-                        inFlightEntries.append(calls)
-                        entries.append(calls)
-
-                        for invocation in invocations {
-                            let output = Transcript.Entry.toolOutput(invocation.output)
-                            inFlightEntries.append(output)
-                            entries.append(output)
-                        }
+                    entries.append(.toolCalls(callsEntry))
+                    for invocation in invocations {
+                        entries.append(.toolOutput(invocation.output))
                     }
 
                     if type == String.self { earlierText += textPartsText(firstCandidate.content.parts) }
@@ -337,7 +372,7 @@ public struct GeminiLanguageModel: LanguageModel {
                         content: text as! Content,
                         rawContent: GeneratedContent(text),
                         transcriptEntries: ArraySlice(entries),
-                        usage: usage.value,
+                        requests: usage,
                         providerMetadata: providerMetadata
                     )
                 }
@@ -348,7 +383,7 @@ public struct GeminiLanguageModel: LanguageModel {
                     content: content,
                     rawContent: generatedContent,
                     transcriptEntries: ArraySlice(entries),
-                    usage: usage.value,
+                    requests: usage,
                     providerMetadata: providerMetadata
                 )
             }
@@ -397,11 +432,6 @@ public struct GeminiLanguageModel: LanguageModel {
         includeSchemaInPrompt: Bool,
         options: GenerationOptions
     ) -> sending LanguageModelSession.ResponseStream<Content> where Content: Generable {
-        // Extract effective configuration from custom options or fall back to model defaults
-        let customOptions = options[custom: GeminiLanguageModel.self]
-        let effectiveThinking = customOptions?.thinking ?? .disabled
-        let effectiveServerTools = customOptions?.serverTools ?? []
-        let effectiveJsonMode = customOptions?.jsonMode
         // Gemini's response schemas can be objects, primitives, or arrays, but not unions.
         let responseSchema = ProviderResponseSchema(schema, generating: type, wrapping: .unionRoots)
 
@@ -417,32 +447,63 @@ public struct GeminiLanguageModel: LanguageModel {
             let task = Task { @Sendable in
                 do {
                     let headers = buildHeaders()
-                    var inFlightEntries: [Transcript.Entry] = []
                     var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
-                    var toolRounds = ToolRoundLimit(provider: "Gemini", options: options)
+                    let toolRounds = session.toolRoundLimit(for: "Gemini", options: options)
                     while true {
                         try Task.checkCancellation()
-                        let requestContext = session.resolvedRequestContext()
+                        let requestContext = try await session.resolvedRequestContext(
+                            including: session.usesDynamicProfile ? state.entries : [],
+                            options: options
+                        )
+                        if let handoff = session.profileContinuationStream(
+                            ifSelectedModelDiffersFrom: profileRequestIdentity,
+                            requestContext: requestContext,
+                            prompt: prompt,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt,
+                            prefixEntries: state.entries,
+                            prefixUsage: state.requests.total,
+                            prefixText: state.responseText
+                        ) {
+                            for try await snapshot in handoff { continuation.yield(snapshot) }
+                            continuation.finish()
+                            return
+                        }
+                        let schemaInstructions = session.schemaInstructions(
+                            for: requestContext,
+                            generating: type,
+                            schema: responseSchema.schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt
+                        )
+                        let customOptions = requestContext.options[custom: GeminiLanguageModel.self]
+                        let effectiveThinking = customOptions?.thinking ?? .disabled
+                        let effectiveServerTools = customOptions?.serverTools ?? []
+                        let effectiveJsonMode = customOptions?.jsonMode
                         let geminiTools = try buildTools(
                             from: requestContext.tools,
                             serverTools: effectiveServerTools
                         )
-                        var requestTranscript = requestContext.transcript
-                        for entry in inFlightEntries {
-                            requestTranscript.append(entry)
-                        }
                         let params = try createGenerateContentParams(
-                            contents: requestTranscript.toGeminiContent(),
+                            contents: try geminiContents(
+                                from: requestContext,
+                                saying: schemaInstructions,
+                                continuing: state.entries
+                            ),
                             tools: geminiTools,
                             generating: type,
                             schema: responseSchema.schema,
-                            options: options,
+                            options: requestContext.options,
                             thinking: effectiveThinking,
                             jsonMode: effectiveJsonMode
                         )
                         let body = try JSONEncoder().encode(params)
                         let stream: AsyncThrowingStream<GeminiGenerateContentResponse, any Error> =
-                            httpSession.fetchEventStream(.post, url: url, headers: headers, body: body)
+                            transport.fetchEventStream(
+                                HTTPRequest(method: .post, url: url, headerFields: headers),
+                                body: body,
+                                timeout: responseStartTimeout
+                            )
                         var parts: [GeminiPart] = []
                         var functionCalls: [GeminiFunctionCall] = []
                         for try await chunk in stream {
@@ -472,27 +533,24 @@ public struct GeminiLanguageModel: LanguageModel {
                         guard !functionCalls.isEmpty else { break }
                         try Task.checkCancellation()
                         let metadata = try textPartMetadata(parts, includeUnsignedText: true)
-                        try toolRounds.record(completed: state.entries)
-                        switch try await resolveFunctionCalls(
+                        try session.recordToolRound(toolRounds, completed: state.entries)
+                        let (callsEntry, resolution) = try await resolveFunctionCalls(
                             functionCalls,
-                            tools: requestContext.tools,
+                            requestContext: requestContext,
+                            currentRoundEntries: state.entries,
+                            providerMetadata: metadata,
                             session: session
-                        ) {
-                        case .stop(let calls):
-                            state.entries.append(.toolCalls(Transcript.ToolCalls(calls, providerMetadata: metadata)))
-                            continuation.yield(try state.stoppedSnapshot())
+                        )
+                        switch resolution {
+                        case .stop:
+                            state.entries.append(.toolCalls(callsEntry))
+                            continuation.yield(try state.stoppedSnapshot(provider: "Gemini"))
                             continuation.finish()
                             return
                         case .invocations(let invocations):
-                            let calls = Transcript.Entry.toolCalls(
-                                Transcript.ToolCalls(invocations.map(\.call), providerMetadata: metadata)
-                            )
-                            inFlightEntries.append(calls)
-                            state.entries.append(calls)
+                            state.entries.append(.toolCalls(callsEntry))
                             for invocation in invocations {
-                                let output = Transcript.Entry.toolOutput(invocation.output)
-                                inFlightEntries.append(output)
-                                state.entries.append(output)
+                                state.entries.append(.toolOutput(invocation.output))
                             }
                         }
                         if let snapshot = state.snapshot() { continuation.yield(snapshot) }
@@ -510,12 +568,8 @@ public struct GeminiLanguageModel: LanguageModel {
         return LanguageModelSession.ResponseStream(stream: stream)
     }
 
-    private func buildHeaders() -> [String: String] {
-        let headers: [String: String] = [
-            "x-goog-api-key": tokenProvider()
-        ]
-
-        return headers
+    private func buildHeaders() -> HTTPFields {
+        [.googleAPIKey: tokenProvider()]
     }
 
     private func buildTools(from tools: [any Tool], serverTools: [CustomGenerationOptions.ServerTool]) throws
@@ -580,6 +634,20 @@ private func createGenerateContentParams<Content: Generable>(
                 break
             }
         }
+
+        // The function-calling mode applies to function declarations, not to server tools,
+        // so it's sent only with the session's tools.
+        if let toolCallingMode = options.toolCallingMode, tools.contains(where: \.isFunctionDeclarations) {
+            let mode =
+                switch toolCallingMode.kind {
+                case .allowed: "AUTO"
+                case .required: "ANY"
+                case .disallowed: "NONE"
+                }
+            var toolConfig = params["toolConfig"]?.objectValue ?? [:]
+            toolConfig["functionCallingConfig"] = .object(["mode": .string(mode)])
+            params["toolConfig"] = .object(toolConfig)
+        }
     }
 
     var generationConfig: [String: JSONValue] = [:]
@@ -627,6 +695,25 @@ private func createGenerateContentParams<Content: Generable>(
     return params
 }
 
+/// The contents of one request: the context's transcript with the schema text after its prompt,
+/// followed by the response's earlier tool rounds.
+///
+/// A profile's context already has those rounds, and its projection is authoritative:
+/// the profile may have removed or reordered them.
+private func geminiContents(
+    from requestContext: LanguageModelSession.RequestContext,
+    saying schemaInstructions: String?,
+    continuing entries: [Transcript.Entry]
+) throws -> [GeminiContent] {
+    var transcript = requestContext.transcript.saying(schemaInstructions)
+    if !requestContext.hasDynamicProfile {
+        for entry in entries {
+            transcript.append(entry)
+        }
+    }
+    return try transcript.toGeminiContent()
+}
+
 private struct ToolInvocationResult {
     let call: Transcript.ToolCall
     let output: Transcript.ToolOutput
@@ -639,18 +726,11 @@ private enum ToolResolutionOutcome {
 
 private func resolveFunctionCalls(
     _ functionCalls: [GeminiFunctionCall],
-    tools: [any Tool],
+    requestContext: LanguageModelSession.RequestContext,
+    currentRoundEntries: [Transcript.Entry],
+    providerMetadata: [String: String]? = nil,
     session: LanguageModelSession
-) async throws -> ToolResolutionOutcome {
-    if functionCalls.isEmpty { return .invocations([]) }
-
-    var toolsByName: [String: any Tool] = [:]
-    for tool in tools {
-        if toolsByName[tool.name] == nil {
-            toolsByName[tool.name] = tool
-        }
-    }
-
+) async throws -> (calls: Transcript.ToolCalls, outcome: ToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
     transcriptCalls.reserveCapacity(functionCalls.count)
     for call in functionCalls {
@@ -666,82 +746,18 @@ private func resolveFunctionCalls(
         )
     }
 
-    if let delegate = session.toolExecutionDelegate {
-        await delegate.didGenerateToolCalls(transcriptCalls, in: session)
+    let callsEntry = Transcript.ToolCalls(transcriptCalls, providerMetadata: providerMetadata)
+    let entries = currentRoundEntries + [.toolCalls(callsEntry)]
+    switch try await session.resolveProfileToolCalls(
+        transcriptCalls,
+        requestContext: requestContext,
+        currentRoundEntries: entries
+    ) {
+    case .stop(let calls):
+        return (callsEntry, .stop(calls: calls))
+    case .invocations(let invocations):
+        return (callsEntry, .invocations(invocations.map { .init(call: $0.call, output: $0.output) }))
     }
-
-    guard !transcriptCalls.isEmpty else { return .invocations([]) }
-
-    var decisions: [ToolExecutionDecision] = []
-    decisions.reserveCapacity(transcriptCalls.count)
-
-    if let delegate = session.toolExecutionDelegate {
-        for call in transcriptCalls {
-            let decision = await delegate.toolCallDecision(for: call, in: session)
-            if case .stop = decision {
-                return .stop(calls: transcriptCalls)
-            }
-            decisions.append(decision)
-        }
-    } else {
-        decisions = Array(repeating: .execute, count: transcriptCalls.count)
-    }
-
-    var results: [ToolInvocationResult] = []
-    results.reserveCapacity(transcriptCalls.count)
-
-    for (index, call) in transcriptCalls.enumerated() {
-        switch decisions[index] {
-        case .stop:
-            // This branch should be unreachable because `.stop` returns during decision collection.
-            // Keep it as a defensive guard in case that logic changes.
-            return .stop(calls: transcriptCalls)
-        case .provideOutput(let segments):
-            let output = Transcript.ToolOutput(
-                id: call.id,
-                toolName: call.toolName,
-                segments: segments
-            )
-            if let delegate = session.toolExecutionDelegate {
-                await delegate.didExecuteToolCall(call, output: output, in: session)
-            }
-            results.append(ToolInvocationResult(call: call, output: output))
-        case .execute:
-            guard let tool = toolsByName[call.toolName] else {
-                let message = Transcript.Segment.text(.init(content: "Tool not found: \(call.toolName)"))
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: call.toolName,
-                    segments: [message]
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(ToolInvocationResult(call: call, output: output))
-                continue
-            }
-
-            do {
-                let segments = try await tool.makeOutputSegments(from: call.arguments)
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: tool.name,
-                    segments: segments
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(ToolInvocationResult(call: call, output: output))
-            } catch {
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didFailToolCall(call, error: error, in: session)
-                }
-                throw LanguageModelSession.ToolCallError(tool: tool, underlyingError: error)
-            }
-        }
-    }
-
-    return .invocations(results)
 }
 
 /// Joins the text parts of a Gemini response.
@@ -754,53 +770,88 @@ private func textPartsText(_ parts: [GeminiPart]?) -> String {
     }.joined() ?? ""
 }
 
-private func emptyResponseContent<Content: Generable>(
-    for type: Content.Type
-) throws -> (content: Content, rawContent: GeneratedContent) {
-    if type == String.self {
-        let raw = GeneratedContent("")
-        return ("" as! Content, raw)
-    }
-
-    let rawEmpty = GeneratedContent(properties: [:])
-    do {
-        let content = try type.init(rawEmpty)
-        return (content, rawEmpty)
-    } catch {
-        let rawNull = try GeneratedContent(json: "null")
-        let content = try type.init(rawNull)
-        return (content, rawNull)
-    }
-}
-
-private func toJSONValue(_ toolOutput: Transcript.ToolOutput) throws -> [String: JSONValue] {
-    var result: [String: JSONValue] = [:]
+private func toGeminiFunctionResponse(
+    _ toolOutput: Transcript.ToolOutput
+) throws -> GeminiFunctionResponse {
+    var resultValues: [String] = []
+    var structuredValue: JSONValue?
+    var parts: [GeminiPart] = []
 
     for segment in toolOutput.segments {
         switch segment {
         case .text(let text):
-            result["result"] = .string(text.content)
+            resultValues.append(text.content)
         case .structure(let structured):
-            // For structured segments, encode the content
-            let data = try JSONEncoder().encode(structured.content)
-            if let jsonString = String(data: data, encoding: .utf8) {
-                result["result"] = .string(jsonString)
+            // Send the content's plain JSON, not the `Codable` form of `GeneratedContent`.
+            let jsonString = structured.content.jsonString
+            resultValues.append(jsonString)
+            structuredValue = try? JSONDecoder().decode(JSONValue.self, from: Data(jsonString.utf8))
+        case .image(let image):
+            switch image.source {
+            case .data(let data, let mimeType):
+                guard ["image/png", "image/jpeg", "image/webp"].contains(mimeType) else {
+                    resultValues.append("<image>")
+                    continue
+                }
+                parts.append(
+                    .inlineData(
+                        GeminiInlineData(
+                            mimeType: mimeType,
+                            data: data.base64EncodedString()
+                        )
+                    )
+                )
+            case .url(let url):
+                if url.isFileURL {
+                    if let data = try geminiFunctionResponseData(from: url) {
+                        parts.append(.inlineData(data))
+                    } else {
+                        resultValues.append("<image>")
+                    }
+                } else {
+                    resultValues.append(url.absoluteString)
+                }
             }
-        case .image:
-            // Ignore images in tool outputs for Gemini conversion
-            break
         }
     }
 
-    return result
+    // Gemini requires `response` to be a JSON object,
+    // so the result goes under a `result` key, as Google's Python SDK does.
+    // An output with only structured content sends that content as a JSON value;
+    // any other output sends its parts as one string.
+    var response: [String: JSONValue] = [:]
+    if resultValues.count == 1, let structuredValue {
+        response["result"] = structuredValue
+    } else if !resultValues.isEmpty {
+        response["result"] = .string(resultValues.joined(separator: "\n"))
+    }
+    return GeminiFunctionResponse(
+        name: toolOutput.toolName,
+        response: response,
+        parts: parts.isEmpty ? nil : parts
+    )
+}
+
+private func geminiFunctionResponseData(from url: URL) throws -> GeminiInlineData? {
+    let mimeType: String
+    switch url.pathExtension.lowercased() {
+    case "png": mimeType = "image/png"
+    case "jpg", "jpeg": mimeType = "image/jpeg"
+    case "webp": mimeType = "image/webp"
+    default: return nil
+    }
+    return try GeminiInlineData(
+        mimeType: mimeType,
+        data: Data(contentsOf: url).base64EncodedString()
+    )
 }
 
 // MARK: - Supporting Types
 
 extension Transcript {
-    fileprivate func toGeminiContent() -> [GeminiContent] {
+    fileprivate func toGeminiContent() throws -> [GeminiContent] {
         var messages = [GeminiContent]()
-        for item in self {
+        for item in geminiReplayEntries {
             switch item {
             case .instructions(let instructions):
                 messages.append(
@@ -848,11 +899,7 @@ extension Transcript {
                 )
             case .toolOutput(let toolOutput):
                 // Add function response as a user message (Gemini API expects function responses from user role)
-                let response = try? toJSONValue(toolOutput)
-                let functionResponse = GeminiFunctionResponse(
-                    name: toolOutput.toolName,
-                    response: response ?? [:]
-                )
+                let functionResponse = try toGeminiFunctionResponse(toolOutput)
                 messages.append(
                     .init(
                         role: .user,
@@ -887,6 +934,12 @@ private enum GeminiTool: Sendable {
                 return .object(["google_maps": .object([:])])
             }
         }
+    }
+
+    /// Whether this tool holds the session's function declarations, not a server tool.
+    var isFunctionDeclarations: Bool {
+        if case .functionDeclarations = self { return true }
+        return false
     }
 
     var toolConfigValue: JSONValue? {
@@ -1038,6 +1091,106 @@ private func textPartMetadata(
     return [textPartsMetadataKey: String(decoding: data, as: UTF8.self)]
 }
 
+/// The text of the stored text parts in `metadata`, if there are any.
+private func storedText(in metadata: [String: String]?) -> String? {
+    guard let json = metadata?[textPartsMetadataKey],
+        let textParts = try? JSONDecoder().decode([GeminiTextHistoryPart].self, from: Data(json.utf8))
+    else { return nil }
+    return textParts.map(\.part.text).joined()
+}
+
+extension Transcript {
+    /// The entries to send on replay, with each turn's stored text parts resolved.
+    ///
+    /// A string response shows the caller the text of its turn's tool rounds,
+    /// and a caller can edit, rebuild, or remove the response but can't see the metadata.
+    /// So stored parts apply only when the response's segments still contain their text,
+    /// and replay sends only text that is in the current segments.
+    /// Otherwise, the segments are the turn's text, without the old signatures,
+    /// and the rounds send only their calls, which keep their signatures.
+    /// The same goes for a finished turn without a response.
+    fileprivate var geminiReplayEntries: [Entry] {
+        var entries = Array(self)
+        var removed: Set<Int> = []
+        for turn in assistantTurns(entries) {
+            if case .prompt(let prompt) = entries[turn.range.lowerBound], prompt.responseFormat != nil {
+                resolveStructuredTurn(in: &entries, turn: turn.range)
+            } else {
+                resolveStringTurn(in: &entries, turn: turn.range, isLast: turn.isLast, removed: &removed)
+            }
+        }
+        return entries.indices.filter { !removed.contains($0) }.map { entries[$0] }
+    }
+
+    private func resolveStringTurn(
+        in entries: inout [Entry],
+        turn: Range<Int>,
+        isLast: Bool,
+        removed: inout Set<Int>
+    ) {
+        let roundText = entries[turn].compactMap { entry -> String? in
+            if case .toolCalls(let calls) = entry { storedText(in: calls.providerMetadata) } else { nil }
+        }.joined()
+        var hasResponse = false
+        var isCurrent = true
+        var carried = roundText
+        for index in turn {
+            guard case .response(var response) = entries[index] else { continue }
+            hasResponse = true
+            let text = response.segments.singleText
+            if response.providerMetadata == stoppedResponseContentMetadata, text == "" {
+                removed.insert(index)
+            } else if let text, text.hasPrefix(carried) {
+                let rest = String(text.dropFirst(carried.count))
+                if rest.isEmpty, !carried.isEmpty {
+                    removed.insert(index)
+                } else if storedText(in: response.providerMetadata) != rest {
+                    response.providerMetadata?[textPartsMetadataKey] = nil
+                    response.segments = [.text(.init(content: rest))]
+                    entries[index] = .response(response)
+                }
+            } else {
+                isCurrent = false
+                response.providerMetadata?[textPartsMetadataKey] = nil
+                entries[index] = .response(response)
+            }
+            carried = ""
+        }
+        guard !(hasResponse ? isCurrent : isLast) else { return }
+        for index in turn {
+            guard case .toolCalls(var calls) = entries[index] else { continue }
+            calls.providerMetadata?[textPartsMetadataKey] = nil
+            entries[index] = .toolCalls(calls)
+        }
+    }
+
+    /// A structured response doesn't include its rounds' text, so they keep it.
+    /// Its stored parts apply only when they are still the response's content.
+    private func resolveStructuredTurn(in entries: inout [Entry], turn: Range<Int>) {
+        for index in turn {
+            guard case .response(var response) = entries[index] else { continue }
+            let current = response.segments.singleText.flatMap { try? GeneratedContent(json: $0) }
+            let stored = storedText(in: response.providerMetadata).flatMap { try? GeneratedContent(json: $0) }
+            if current == nil || current != stored {
+                response.providerMetadata?[textPartsMetadataKey] = nil
+                entries[index] = .response(response)
+            }
+        }
+    }
+}
+
+extension [Transcript.Segment] {
+    /// The segments' text, if they are all text.
+    fileprivate var singleText: String? {
+        var result = ""
+        for segment in self {
+            guard case .text(let text) = segment else { return nil }
+            result += text.content
+        }
+        return result
+    }
+}
+
 private func restoreTextParts(
     from metadata: [String: String]?,
     around functionCalls: [GeminiPart] = []
@@ -1120,6 +1273,7 @@ private struct GeminiFunctionCall: Codable, Sendable {
 private struct GeminiFunctionResponse: Codable, Sendable {
     let name: String
     let response: [String: JSONValue]
+    let parts: [GeminiPart]?
 }
 
 private struct GeminiGenerateContentResponse: Codable, Sendable {
@@ -1188,4 +1342,8 @@ enum GeminiError: Error, CustomStringConvertible {
             return "No candidate in response"
         }
     }
+}
+
+extension HTTPField.Name {
+    fileprivate static let googleAPIKey = Self("x-goog-api-key")!
 }

@@ -1,4 +1,8 @@
 import Foundation
+import HTTPTypes
+#if !os(WASI)
+    import HTTPTypesFoundation
+#endif
 import JSONSchema
 import OrderedCollections
 
@@ -13,7 +17,7 @@ import OrderedCollections
 /// ```swift
 /// let model = OllamaLanguageModel(model: "qwen2.5")
 /// ```
-public struct OllamaLanguageModel: LanguageModel {
+public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// The reason the model is unavailable.
     /// This model is always available.
     public typealias UnavailableReason = Never
@@ -54,18 +58,28 @@ public struct OllamaLanguageModel: LanguageModel {
     /// The model identifier to use for generation.
     public let model: String
 
-    private let httpSession: HTTPSession
+    /// How long to wait for a streamed response to start. With URLSession, it's how long to
+    /// wait for each part of the response, so it applies while the response streams too.
+    public let responseStartTimeout: Duration?
+
+    private let transport: any HTTPTransport
+    let profileRequestIdentity = UUID()
 
     /// Creates an Ollama language model.
     ///
     /// - Parameters:
     ///   - baseURL: The base URL for the Ollama server. Defaults to `http://localhost:11434`.
     ///   - model: The model identifier (for example, "qwen2.5" or "llama3.3").
-    ///   - session: The HTTP session or client used for network requests.
+    ///   - responseStartTimeout: How long to wait for a streamed response to start, or `nil`, the
+    ///     default, for the transport to decide: a URL session waits as its configuration says, and
+    ///     AsyncHTTPClient up to 180 seconds. On Linux, a URL session waits whole seconds, so it
+    ///     rounds up to the next one.
+    ///   - transport: How it sends its requests: by default ``makeDefaultTransport()``.
     public init(
         baseURL: URL = defaultBaseURL,
         model: String,
-        session: HTTPSession = makeDefaultSession(),
+        responseStartTimeout: Duration? = nil,
+        transport: any HTTPTransport = makeDefaultTransport(),
     ) {
         var baseURL = baseURL
         if !baseURL.path.hasSuffix("/") {
@@ -74,7 +88,18 @@ public struct OllamaLanguageModel: LanguageModel {
 
         self.baseURL = baseURL
         self.model = model
-        self.httpSession = session
+        self.responseStartTimeout = responseStartTimeout
+        self.transport = transport
+    }
+
+    /// Creates a model that sends its requests with `session`.
+    @available(*, deprecated, renamed: "init(baseURL:model:transport:)")
+    public init(
+        baseURL: URL = defaultBaseURL,
+        model: String,
+        session: HTTPSession
+    ) {
+        self.init(baseURL: baseURL, model: model, transport: session)
     }
 
     public func respond<Content>(
@@ -119,7 +144,6 @@ public struct OllamaLanguageModel: LanguageModel {
         includeSchemaInPrompt: Bool,
         options: GenerationOptions
     ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
-        let ollamaOptions = convertOptions(options)
         let ollamaFormat: JSONValue?
         if type == String.self {
             ollamaFormat = nil
@@ -128,80 +152,138 @@ public struct OllamaLanguageModel: LanguageModel {
             ollamaFormat = try JSONValue(schema)
         }
 
-        let requestContext = session.resolvedRequestContext()
-        let ollamaTools = try requestContext.tools.map(convertToolToOllamaFormat)
-        var messages = try requestContext.transcript.toOllamaMessages()
-        if messages.isEmpty {
-            messages.append(.init(role: .user, content: prompt.description))
-        }
-        let params = try createChatParams(
-            model: model,
-            messages: messages,
-            tools: ollamaTools.isEmpty ? nil : ollamaTools,
-            options: ollamaOptions,
-            stream: false,
-            format: ollamaFormat,
-            parameters: extractTopLevelChatParameters(options)
-        )
-
         let url = baseURL.appendingPathComponent("api/chat")
-        let body = try encodeChatParams(params)
-        let reply: ChatReply = try await httpSession.fetch(
-            .post,
-            url: url,
-            body: body,
-            dateDecodingStrategy: .iso8601WithFractionalSeconds
-        )
-        let chatResponse = try reply.response()
-
         var entries: [Transcript.Entry] = []
-        let usage = chatResponse.reportedUsage?.value ?? .zero
+        var usage = RequestsUsage()
+        var earlierText = ""
+        var inFlightMessages: [OllamaMessage] = []
+        let toolRounds = session.toolRoundLimit(for: "Ollama", options: options)
 
-        if let toolCalls = chatResponse.message.toolCalls, !toolCalls.isEmpty {
-            let resolution = try await resolveToolCalls(
-                toolCalls,
-                tools: requestContext.tools,
-                session: session
+        while true {
+            let requestContext = try await session.resolvedRequestContext(
+                including: session.usesDynamicProfile ? entries : [],
+                options: options
             )
-            switch resolution {
-            case .stop(let calls):
-                if !calls.isEmpty {
-                    entries.append(.toolCalls(Transcript.ToolCalls(calls)))
+            if let continuation = try await session.profileContinuationResponse(
+                ifSelectedModelDiffersFrom: profileRequestIdentity,
+                requestContext: requestContext,
+                prompt: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                prefixEntries: entries,
+                prefixUsage: usage.total,
+                prefixText: earlierText
+            ) {
+                return continuation
+            }
+            let schemaInstructions = session.schemaInstructions(
+                for: requestContext,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt
+            )
+            let ollamaTools = try requestContext.options.toolsOffered(from: requestContext.tools).map(
+                convertToolToOllamaFormat
+            )
+            var messages = try ollamaMessages(
+                from: requestContext.transcript.saying(schemaInstructions),
+                replacing: entries,
+                with: inFlightMessages,
+                hasDynamicProfile: requestContext.hasDynamicProfile
+            )
+            if messages.isEmpty {
+                messages.append(.init(role: .user, content: prompt.description))
+            }
+            let params = try createChatParams(
+                model: model,
+                messages: messages,
+                tools: ollamaTools.isEmpty ? nil : ollamaTools,
+                options: convertOptions(requestContext.options),
+                stream: false,
+                format: ollamaFormat,
+                parameters: extractTopLevelChatParameters(requestContext.options)
+            )
+            let reply: ChatReply = try await transport.fetch(
+                HTTPRequest(method: .post, url: url),
+                body: try encodeChatParams(params),
+                dateDecodingStrategy: .iso8601WithFractionalSeconds
+            )
+            let chatResponse = try reply.response()
+            usage.add(chatResponse.reportedUsage)
+            let thinking = chatResponse.message.thinking ?? ""
+            let reasoning = thinking.isEmpty ? nil : Transcript.Reasoning.ollama(thinking)
+
+            if let toolCalls = chatResponse.message.toolCalls, !toolCalls.isEmpty {
+                try session.recordToolRound(toolRounds, completed: entries)
+                if let reasoning {
+                    entries.append(.reasoning(reasoning))
+                    try await session.profileDidProduceEntries(
+                        [.reasoning(reasoning)],
+                        requestContext: requestContext,
+                        currentRoundEntries: entries
+                    )
                 }
-                return LanguageModelSession.Response(
-                    content: "" as! Content,
-                    rawContent: GeneratedContent(""),
-                    transcriptEntries: ArraySlice(entries),
-                    usage: usage
+                let (callsEntry, resolution) = try await resolveToolCalls(
+                    toolCalls,
+                    requestContext: requestContext,
+                    currentRoundEntries: entries,
+                    session: session
                 )
-            case .invocations(let invocations):
-                if !invocations.isEmpty {
-                    entries.append(.toolCalls(Transcript.ToolCalls(invocations.map(\.call))))
+                switch resolution {
+                case .stop:
+                    entries.append(.toolCalls(callsEntry))
+                    return try stoppedResponse(
+                        generating: type,
+                        provider: "Ollama",
+                        transcriptEntries: entries,
+                        requests: usage
+                    )
+                case .invocations(let invocations):
+                    inFlightMessages.append(
+                        .init(
+                            role: .assistant,
+                            content: chatResponse.message.content ?? "",
+                            thinking: thinking.isEmpty ? nil : thinking,
+                            toolCalls: try toolCalls.map { try JSONValue($0) }
+                        )
+                    )
+                    entries.append(.toolCalls(callsEntry))
                     for invocation in invocations {
                         entries.append(.toolOutput(invocation.output))
+                        let (text, images) = convertSegmentsToOllama(invocation.output.segments)
+                        inFlightMessages.append(
+                            .init(
+                                role: .tool,
+                                content: text,
+                                images: images.isEmpty ? nil : images,
+                                toolName: invocation.call.toolName
+                            )
+                        )
                     }
+                    if type == String.self { earlierText += chatResponse.message.content ?? "" }
+                    continue
                 }
             }
-        }
 
-        let text = chatResponse.message.content ?? ""
-        if type == String.self {
-            return LanguageModelSession.Response(
-                content: text as! Content,
-                rawContent: GeneratedContent(text),
+            if let reasoning { entries.append(.reasoning(reasoning)) }
+            let text = earlierText + (chatResponse.message.content ?? "")
+            if type == String.self {
+                return .init(
+                    content: text as! Content,
+                    rawContent: GeneratedContent(text),
+                    transcriptEntries: ArraySlice(entries),
+                    requests: usage
+                )
+            }
+            let generatedContent = try GeneratedContent(json: text)
+            return .init(
+                content: try type.init(generatedContent),
+                rawContent: generatedContent,
                 transcriptEntries: ArraySlice(entries),
-                usage: usage
+                requests: usage
             )
         }
-
-        let generatedContent = try GeneratedContent(json: text)
-        let content = try type.init(generatedContent)
-        return LanguageModelSession.Response(
-            content: content,
-            rawContent: generatedContent,
-            transcriptEntries: ArraySlice(entries),
-            usage: usage
-        )
     }
 
     public func streamResponse<Content>(
@@ -251,57 +333,108 @@ public struct OllamaLanguageModel: LanguageModel {
             continuation in
             let task = Task {
                 do {
-                    let format = type == String.self ? nil : try JSONValue(convertSchemaToOllamaFormat(schema))
+                    let format: JSONValue? =
+                        type == String.self ? nil : try JSONValue(convertSchemaToOllamaFormat(schema))
                     var inFlightMessages: [OllamaMessage] = []
                     var state = StreamingResponseState<Content>()
-                    var toolRounds = ToolRoundLimit(provider: "Ollama", options: options)
+                    let toolRounds = session.toolRoundLimit(for: "Ollama", options: options)
                     while true {
                         try Task.checkCancellation()
-                        let requestContext = session.resolvedRequestContext()
-                        let tools = try requestContext.tools.map(convertToolToOllamaFormat)
-                        var messages = try requestContext.transcript.toOllamaMessages()
+                        let requestContext = try await session.resolvedRequestContext(
+                            including: session.usesDynamicProfile ? state.entries : [],
+                            options: options
+                        )
+                        if let handoff = session.profileContinuationStream(
+                            ifSelectedModelDiffersFrom: profileRequestIdentity,
+                            requestContext: requestContext,
+                            prompt: prompt,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt,
+                            prefixEntries: state.entries,
+                            prefixUsage: state.requests.total,
+                            prefixText: state.responseText
+                        ) {
+                            for try await snapshot in handoff { continuation.yield(snapshot) }
+                            continuation.finish()
+                            return
+                        }
+                        let schemaInstructions = session.schemaInstructions(
+                            for: requestContext,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt
+                        )
+                        let tools = try requestContext.options.toolsOffered(from: requestContext.tools).map(
+                            convertToolToOllamaFormat
+                        )
+                        var messages = try ollamaMessages(
+                            from: requestContext.transcript.saying(schemaInstructions),
+                            replacing: state.entries,
+                            with: inFlightMessages,
+                            hasDynamicProfile: requestContext.hasDynamicProfile
+                        )
                         if messages.isEmpty {
                             messages.append(.init(role: .user, content: prompt.description))
                         }
-                        messages.append(contentsOf: inFlightMessages)
                         let params = try createChatParams(
                             model: model,
                             messages: messages,
                             tools: tools.isEmpty ? nil : tools,
-                            options: convertOptions(options),
+                            options: convertOptions(requestContext.options),
                             stream: true,
                             format: format,
-                            parameters: extractTopLevelChatParameters(options)
+                            parameters: extractTopLevelChatParameters(requestContext.options)
                         )
                         let body = try encodeChatParams(params)
-                        let chunks: AsyncThrowingStream<ChatReply, any Error> = httpSession.fetchStream(
-                            .post,
-                            url: url,
+                        let chunks: AsyncThrowingStream<ChatReply, any Error> = transport.fetchStream(
+                            HTTPRequest(method: .post, url: url),
                             body: body,
-                            dateDecodingStrategy: .iso8601WithFractionalSeconds
+                            dateDecodingStrategy: .iso8601WithFractionalSeconds,
+                            timeout: responseStartTimeout
                         )
                         var toolCalls: [OllamaToolCall] = []
+                        var thinking = ""
                         for try await reply in chunks {
                             let chunk = try reply.response()
                             state.usage.merge(chunk.reportedUsage)
                             if let piece = chunk.message.content { state.text += piece }
+                            if let piece = chunk.message.thinking { thinking += piece }
                             toolCalls.append(contentsOf: chunk.message.toolCalls ?? [])
                             if chunk.message.content != nil || chunk.reportedUsage != nil {
                                 if let snapshot = state.snapshot() { continuation.yield(snapshot) }
                             }
                             if chunk.done { break }
                         }
-                        guard !toolCalls.isEmpty else { break }
+                        guard !toolCalls.isEmpty else {
+                            // The final round's reasoning reaches the last snapshot.
+                            if !thinking.isEmpty {
+                                state.entries.append(.reasoning(.ollama(thinking)))
+                                if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                            }
+                            break
+                        }
                         try Task.checkCancellation()
-                        try toolRounds.record(completed: state.entries)
-                        switch try await resolveToolCalls(
+                        try session.recordToolRound(toolRounds, completed: state.entries)
+                        if !thinking.isEmpty {
+                            let reasoning = Transcript.Reasoning.ollama(thinking)
+                            state.entries.append(.reasoning(reasoning))
+                            try await session.profileDidProduceEntries(
+                                [.reasoning(reasoning)],
+                                requestContext: requestContext,
+                                currentRoundEntries: state.entries
+                            )
+                        }
+                        let (callsEntry, resolution) = try await resolveToolCalls(
                             toolCalls,
-                            tools: requestContext.tools,
+                            requestContext: requestContext,
+                            currentRoundEntries: state.entries,
                             session: session
-                        ) {
-                        case .stop(let calls):
-                            state.entries.append(.toolCalls(Transcript.ToolCalls(calls)))
-                            continuation.yield(try state.stoppedSnapshot())
+                        )
+                        switch resolution {
+                        case .stop:
+                            state.entries.append(.toolCalls(callsEntry))
+                            continuation.yield(try state.stoppedSnapshot(provider: "Ollama"))
                             continuation.finish()
                             return
                         case .invocations(let invocations):
@@ -309,10 +442,11 @@ public struct OllamaLanguageModel: LanguageModel {
                                 .init(
                                     role: .assistant,
                                     content: state.text,
+                                    thinking: thinking.isEmpty ? nil : thinking,
                                     toolCalls: try toolCalls.map { try JSONValue($0) }
                                 )
                             )
-                            state.entries.append(.toolCalls(Transcript.ToolCalls(invocations.map(\.call))))
+                            state.entries.append(.toolCalls(callsEntry))
                             for invocation in invocations {
                                 state.entries.append(.toolOutput(invocation.output))
                                 let (text, images) = convertSegmentsToOllama(invocation.output.segments)
@@ -342,6 +476,21 @@ public struct OllamaLanguageModel: LanguageModel {
 
 // MARK: - Tool Invocation Handling
 
+private func ollamaMessages(
+    from transcript: Transcript,
+    replacing currentRoundEntries: [Transcript.Entry],
+    with continuation: [OllamaMessage],
+    hasDynamicProfile: Bool
+) throws -> [OllamaMessage] {
+    try toolContinuationMessages(
+        from: transcript,
+        replacing: currentRoundEntries,
+        with: continuation,
+        hasDynamicProfile: hasDynamicProfile,
+        convert: { try $0.toOllamaMessages() }
+    )
+}
+
 private struct ToolInvocationResult {
     let call: Transcript.ToolCall
     let output: Transcript.ToolOutput
@@ -354,20 +503,10 @@ private enum ToolResolutionOutcome {
 
 private func resolveToolCalls(
     _ toolCalls: [OllamaToolCall],
-    tools: [any Tool],
+    requestContext: LanguageModelSession.RequestContext,
+    currentRoundEntries: [Transcript.Entry],
     session: LanguageModelSession
-) async throws -> ToolResolutionOutcome {
-    if toolCalls.isEmpty {
-        return .invocations([])
-    }
-
-    var toolsByName: [String: any Tool] = [:]
-    for tool in tools {
-        if toolsByName[tool.name] == nil {
-            toolsByName[tool.name] = tool
-        }
-    }
-
+) async throws -> (calls: Transcript.ToolCalls, outcome: ToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
     transcriptCalls.reserveCapacity(toolCalls.count)
     for call in toolCalls {
@@ -382,82 +521,19 @@ private func resolveToolCalls(
         )
     }
 
-    if let delegate = session.toolExecutionDelegate {
-        await delegate.didGenerateToolCalls(transcriptCalls, in: session)
+    let callsEntry = Transcript.ToolCalls(transcriptCalls)
+    let entries = currentRoundEntries + [.toolCalls(callsEntry)]
+    switch try await session.resolveProfileToolCalls(
+        transcriptCalls,
+        requestContext: requestContext,
+        currentRoundEntries: entries,
+        offeredTools: requestContext.options.toolsOffered(from: requestContext.tools)
+    ) {
+    case .stop(let calls):
+        return (callsEntry, .stop(calls: calls))
+    case .invocations(let invocations):
+        return (callsEntry, .invocations(invocations.map { .init(call: $0.call, output: $0.output) }))
     }
-
-    guard !transcriptCalls.isEmpty else { return .invocations([]) }
-
-    var decisions: [ToolExecutionDecision] = []
-    decisions.reserveCapacity(transcriptCalls.count)
-
-    if let delegate = session.toolExecutionDelegate {
-        for call in transcriptCalls {
-            let decision = await delegate.toolCallDecision(for: call, in: session)
-            if case .stop = decision {
-                return .stop(calls: transcriptCalls)
-            }
-            decisions.append(decision)
-        }
-    } else {
-        decisions = Array(repeating: .execute, count: transcriptCalls.count)
-    }
-
-    var results: [ToolInvocationResult] = []
-    results.reserveCapacity(transcriptCalls.count)
-
-    for (index, call) in transcriptCalls.enumerated() {
-        switch decisions[index] {
-        case .stop:
-            // This branch should be unreachable because `.stop` returns during decision collection.
-            // Keep it as a defensive guard in case that logic changes.
-            return .stop(calls: transcriptCalls)
-        case .provideOutput(let segments):
-            let output = Transcript.ToolOutput(
-                id: call.id,
-                toolName: call.toolName,
-                segments: segments
-            )
-            if let delegate = session.toolExecutionDelegate {
-                await delegate.didExecuteToolCall(call, output: output, in: session)
-            }
-            results.append(ToolInvocationResult(call: call, output: output))
-        case .execute:
-            guard let tool = toolsByName[call.toolName] else {
-                let message = Transcript.Segment.text(.init(content: "Tool not found: \(call.toolName)"))
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: call.toolName,
-                    segments: [message]
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(ToolInvocationResult(call: call, output: output))
-                continue
-            }
-
-            do {
-                let segments = try await tool.makeOutputSegments(from: call.arguments)
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: tool.name,
-                    segments: segments
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(ToolInvocationResult(call: call, output: output))
-            } catch {
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didFailToolCall(call, error: error, in: session)
-                }
-                throw LanguageModelSession.ToolCallError(tool: tool, underlyingError: error)
-            }
-        }
-    }
-
-    return .invocations(results)
 }
 
 // MARK: - Conversions
@@ -595,12 +671,14 @@ struct OllamaMessage: Hashable, Codable, Sendable {
 
     let role: Role
     let content: String
+    /// What the model reasoned before this message, given back so it goes on from it.
+    let thinking: String?
     let images: [String]?
     let toolCalls: [JSONValue]?
     let toolName: String?
 
     enum CodingKeys: String, CodingKey {
-        case role, content, images
+        case role, content, thinking, images
         case toolCalls = "tool_calls"
         case toolName = "tool_name"
     }
@@ -608,12 +686,14 @@ struct OllamaMessage: Hashable, Codable, Sendable {
     init(
         role: Role,
         content: String,
+        thinking: String? = nil,
         images: [String]? = nil,
         toolCalls: [JSONValue]? = nil,
         toolName: String? = nil
     ) {
         self.role = role
         self.content = content
+        self.thinking = thinking
         self.images = images
         self.toolCalls = toolCalls
         self.toolName = toolName
@@ -622,7 +702,25 @@ struct OllamaMessage: Hashable, Codable, Sendable {
 
 private extension Transcript {
     func toOllamaMessages() throws -> [OllamaMessage] {
-        try compactMap { entry -> OllamaMessage? in
+        // A model's reasoning goes back with the assistant message it came before, as Ollama
+        // takes it: a reasoning model goes on from its reasoning, not from nothing.
+        var reasoning: String?
+        return try compactMap { entry -> OllamaMessage? in
+            if case .reasoning(let entry) = entry {
+                // Only Ollama's own: another provider's reasoning is its own to replay.
+                if entry.origin == .ollama {
+                    reasoning = [reasoning, entry.segments.ollamaText].compactMap { $0 }.joined(separator: "\n")
+                }
+                return nil
+            }
+            var thinking: String?
+            switch entry {
+            case .response, .toolCalls: (thinking, reasoning) = (reasoning, nil)
+            // Reasoning no assistant message followed, from a turn that failed or was cancelled,
+            // isn't the next turn's: a prompt or instructions start anew.
+            case .prompt, .instructions: reasoning = nil
+            default: break
+            }
             let role: OllamaMessage.Role
             let segments: [Transcript.Segment]
             switch entry {
@@ -633,7 +731,6 @@ private extension Transcript {
                 role = .user
                 segments = prompt.segments
             case .reasoning:
-                // Keep display history in the transcript without sending unsupported replay state.
                 return nil
             case .response(let response):
                 role = .assistant
@@ -642,6 +739,7 @@ private extension Transcript {
                 return .init(
                     role: .assistant,
                     content: "",
+                    thinking: thinking,
                     toolCalls: try calls.map { call in
                         try JSONValue(
                             OllamaToolCall(
@@ -662,8 +760,31 @@ private extension Transcript {
                 )
             }
             let (text, images) = convertSegmentsToOllama(segments)
-            return .init(role: role, content: text, images: images.isEmpty ? nil : images)
+            return .init(
+                role: role,
+                content: text,
+                thinking: role == .assistant ? thinking : nil,
+                images: images.isEmpty ? nil : images
+            )
         }
+    }
+}
+
+private extension Transcript.Reasoning {
+    /// Ollama's reasoning, as it streamed.
+    static func ollama(_ thinking: String) -> Self {
+        .init(origin: .ollama, segments: [.text(.init(content: thinking))])
+    }
+}
+
+private extension [Transcript.Segment] {
+    /// A reasoning entry's text, as it's given back.
+    var ollamaText: String? {
+        let text = compactMap { segment -> String? in
+            if case .text(let text) = segment { return text.content }
+            return nil
+        }.joined()
+        return text.isEmpty ? nil : text
     }
 }
 
@@ -751,11 +872,14 @@ private struct ChatResponse: Decodable, Sendable {
 private struct ChatMessageResponse: Decodable, Sendable {
     let role: OllamaMessage.Role
     let content: String?
+    /// What a reasoning model reasoned, apart from its answer.
+    let thinking: String?
     let toolCalls: [OllamaToolCall]?
 
     private enum CodingKeys: String, CodingKey {
         case role
         case content
+        case thinking
         case toolCalls = "tool_calls"
     }
 }

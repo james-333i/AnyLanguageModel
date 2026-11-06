@@ -1,4 +1,8 @@
 import Foundation
+import HTTPTypes
+#if !os(WASI)
+    import HTTPTypesFoundation
+#endif
 import JSONSchema
 
 #if canImport(FoundationNetworking)
@@ -17,7 +21,7 @@ import JSONSchema
 ///     model: "gpt-4"
 /// )
 /// ```
-public struct OpenAILanguageModel: LanguageModel {
+public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// The reason the model is unavailable.
     /// This model is always available.
     public typealias UnavailableReason = Never
@@ -397,7 +401,12 @@ public struct OpenAILanguageModel: LanguageModel {
     /// The API variant to use.
     public let apiVariant: APIVariant
 
-    private let httpSession: HTTPSession
+    /// How long to wait for a streamed response to start. With URLSession, it's how long to
+    /// wait for each part of the response, so it applies while the response streams too.
+    public let responseStartTimeout: Duration?
+
+    private let transport: any HTTPTransport
+    let profileRequestIdentity = UUID()
 
     /// Creates an OpenAI language model.
     ///
@@ -406,13 +415,18 @@ public struct OpenAILanguageModel: LanguageModel {
     ///   - apiKey: Your OpenAI API key or a closure that returns it.
     ///   - model: The model identifier (for example, "gpt-4" or "gpt-3.5-turbo").
     ///   - apiVariant: The API variant to use. Defaults to `.chatCompletions`.
-    ///   - session: The HTTP session or client used for network requests.
+    ///   - responseStartTimeout: How long to wait for a streamed response to start, or `nil`, the
+    ///     default, for the transport to decide: a URL session waits as its configuration says, and
+    ///     AsyncHTTPClient up to 180 seconds. On Linux, a URL session waits whole seconds, so it
+    ///     rounds up to the next one.
+    ///   - transport: How it sends its requests: by default ``makeDefaultTransport()``.
     public init(
         baseURL: URL = defaultBaseURL,
         apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
         model: String,
         apiVariant: APIVariant = .chatCompletions,
-        session: HTTPSession = makeDefaultSession(),
+        responseStartTimeout: Duration? = nil,
+        transport: any HTTPTransport = makeDefaultTransport(),
     ) {
         var baseURL = baseURL
         if !baseURL.path.hasSuffix("/") {
@@ -423,7 +437,20 @@ public struct OpenAILanguageModel: LanguageModel {
         self.tokenProvider = tokenProvider
         self.model = model
         self.apiVariant = apiVariant
-        self.httpSession = session
+        self.responseStartTimeout = responseStartTimeout
+        self.transport = transport
+    }
+
+    /// Creates a model that sends its requests with `session`.
+    @available(*, deprecated, renamed: "init(baseURL:apiKey:model:apiVariant:transport:)")
+    public init(
+        baseURL: URL = defaultBaseURL,
+        apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
+        model: String,
+        apiVariant: APIVariant = .chatCompletions,
+        session: HTTPSession
+    ) {
+        self.init(baseURL: baseURL, apiKey: tokenProvider(), model: model, apiVariant: apiVariant, transport: session)
     }
 
     public func respond<Content>(
@@ -471,15 +498,19 @@ public struct OpenAILanguageModel: LanguageModel {
         switch apiVariant {
         case .chatCompletions:
             return try await respondWithChatCompletions(
+                prompt: prompt,
                 generating: type,
                 schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
                 options: options,
                 session: session
             )
         case .responses:
             return try await respondWithResponses(
+                prompt: prompt,
                 generating: type,
                 schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
                 options: options,
                 session: session
             )
@@ -487,15 +518,17 @@ public struct OpenAILanguageModel: LanguageModel {
     }
 
     private func respondWithChatCompletions<Content>(
+        prompt: Prompt,
         generating type: Content.Type,
         schema: GenerationSchema,
+        includeSchemaInPrompt: Bool,
         options: GenerationOptions,
         session: LanguageModelSession
     ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
         // Structured outputs need an object root.
         let responseSchema = ProviderResponseSchema(schema, generating: type, wrapping: .nonObjectRoots)
         var entries: [Transcript.Entry] = []
-        var usage = ReportedUsage()
+        var usage = RequestsUsage()
         var text = ""
         // The text of earlier tool rounds, which string responses include.
         var earlierText = ""
@@ -503,32 +536,56 @@ public struct OpenAILanguageModel: LanguageModel {
         var roundText = ""
         var inFlightMessages: [OpenAIMessage] = []
 
-        var toolRounds = ToolRoundLimit(provider: "OpenAI", options: options)
+        let toolRounds = session.toolRoundLimit(for: "OpenAI", options: options)
         // Loop until no more tool calls
         while true {
-            let requestContext = session.resolvedRequestContext()
+            let requestContext = try await session.resolvedRequestContext(
+                including: session.usesDynamicProfile ? entries : [],
+                options: options
+            )
+            if let continuation = try await session.profileContinuationResponse(
+                ifSelectedModelDiffersFrom: profileRequestIdentity,
+                requestContext: requestContext,
+                prompt: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                prefixEntries: entries,
+                prefixUsage: usage.total,
+                prefixText: earlierText
+            ) {
+                return continuation
+            }
+            let schemaInstructions = session.schemaInstructions(
+                for: requestContext,
+                generating: type,
+                schema: responseSchema.schema,
+                includeSchemaInPrompt: includeSchemaInPrompt
+            )
             let tools =
                 requestContext.tools.isEmpty
                 ? nil : requestContext.tools.map(convertToolToOpenAIFormat)
-            let messages = requestContext.transcript.toOpenAIMessages() + inFlightMessages
+            let messages = openAIMessages(
+                from: requestContext.transcript.saying(schemaInstructions),
+                replacing: entries,
+                with: inFlightMessages,
+                hasDynamicProfile: requestContext.hasDynamicProfile,
+                host: baseURL.host
+            )
             let params = try ChatCompletions.createRequestBody(
                 model: model,
                 messages: messages,
                 tools: tools,
                 generating: type,
                 schema: responseSchema.schema,
-                options: options,
+                options: requestContext.options,
                 stream: false
             )
 
             let url = baseURL.appendingPathComponent("chat/completions")
             let body = try JSONEncoder().encode(params)
-            let resp: ChatCompletions.Response = try await httpSession.fetch(
-                .post,
-                url: url,
-                headers: [
-                    "Authorization": "Bearer \(tokenProvider())"
-                ],
+            let resp: ChatCompletions.Response = try await transport.fetch(
+                HTTPRequest(method: .post, url: url, headerFields: [.authorization: "Bearer \(tokenProvider())"]),
                 body: body
             )
 
@@ -551,40 +608,41 @@ public struct OpenAILanguageModel: LanguageModel {
             }
 
             let toolCallMessage = choice.message
+            let reasoning = toolCallMessage.reasoningEntry(host: baseURL.host)
             if let toolCalls = toolCallMessage.toolCalls, !toolCalls.isEmpty {
-                try toolRounds.record(completed: entries)
-                let resolution = try await resolveToolCalls(
+                try session.recordToolRound(toolRounds, completed: entries)
+                if let reasoning {
+                    entries.append(.reasoning(reasoning))
+                    try await session.profileDidProduceEntries(
+                        [.reasoning(reasoning)],
+                        requestContext: requestContext,
+                        currentRoundEntries: entries
+                    )
+                }
+                let (callsEntry, resolution) = try await resolveToolCalls(
                     toolCalls,
-                    tools: requestContext.tools,
+                    requestContext: requestContext,
+                    currentRoundEntries: entries,
+                    providerMetadata: assistantContentMetadata(toolCallMessage.content),
                     session: session
                 )
                 switch resolution {
                 case .stop(let calls):
                     if !calls.isEmpty {
-                        entries.append(
-                            .toolCalls(
-                                Transcript.ToolCalls(
-                                    calls,
-                                    providerMetadata: assistantContentMetadata(toolCallMessage.content)
-                                )
-                            )
-                        )
+                        entries.append(.toolCalls(callsEntry))
                     }
-                    let empty = try emptyResponseContent(for: type)
-                    return LanguageModelSession.Response(
-                        content: empty.content,
-                        rawContent: empty.rawContent,
-                        transcriptEntries: ArraySlice(entries),
-                        usage: usage.value
+                    return try stoppedResponse(
+                        generating: type,
+                        provider: "OpenAI",
+                        transcriptEntries: entries,
+                        requests: usage,
+                        providerMetadata: stoppedResponseContentMetadata
                     )
                 case .invocations(let invocations):
                     if !invocations.isEmpty {
-                        let calls = Transcript.ToolCalls(
-                            invocations.map(\.call),
-                            providerMetadata: assistantContentMetadata(toolCallMessage.content)
-                        )
+                        let calls = callsEntry
                         entries.append(.toolCalls(calls))
-                        inFlightMessages.append(toolCallsMessage(calls))
+                        inFlightMessages.append(toolCallsMessage(calls, reasoning: reasoning, host: baseURL.host))
                         for invocation in invocations {
                             let output = invocation.output
                             entries.append(.toolOutput(output))
@@ -601,6 +659,8 @@ public struct OpenAILanguageModel: LanguageModel {
                 }
             }
 
+            // Kept for the response that follows these entries, so replay sends it back.
+            if let reasoning { entries.append(.reasoning(reasoning)) }
             roundText = choice.message.content ?? ""
             text = earlierText + roundText
             break
@@ -611,7 +671,7 @@ public struct OpenAILanguageModel: LanguageModel {
                 content: text as! Content,
                 rawContent: GeneratedContent(text),
                 transcriptEntries: ArraySlice(entries),
-                usage: usage.value,
+                requests: usage,
                 providerMetadata: responseContentMetadata(text, roundText: roundText)
             )
         }
@@ -622,54 +682,82 @@ public struct OpenAILanguageModel: LanguageModel {
             content: content,
             rawContent: generatedContent,
             transcriptEntries: ArraySlice(entries),
-            usage: usage.value
+            requests: usage
         )
     }
 
     private func respondWithResponses<Content>(
+        prompt: Prompt,
         generating type: Content.Type,
         schema: GenerationSchema,
+        includeSchemaInPrompt: Bool,
         options: GenerationOptions,
         session: LanguageModelSession
     ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
         // Structured outputs need an object root.
         let responseSchema = ProviderResponseSchema(schema, generating: type, wrapping: .nonObjectRoots)
         var entries: [Transcript.Entry] = []
-        var usage = ReportedUsage()
+        var usage = RequestsUsage()
         var text = ""
         // The text of earlier tool rounds, which string responses include.
         var earlierText = ""
+        // The text of the final round, which replay sends as the response.
+        var roundText = ""
         var lastOutput: [JSONValue]?
         var inFlightMessages: [OpenAIMessage] = []
 
         let url = baseURL.appendingPathComponent("responses")
 
-        var toolRounds = ToolRoundLimit(provider: "OpenAI", options: options)
+        let toolRounds = session.toolRoundLimit(for: "OpenAI", options: options)
         // Loop until no more tool calls
         while true {
-            let requestContext = session.resolvedRequestContext()
+            let requestContext = try await session.resolvedRequestContext(
+                including: session.usesDynamicProfile ? entries : [],
+                options: options
+            )
+            if let continuation = try await session.profileContinuationResponse(
+                ifSelectedModelDiffersFrom: profileRequestIdentity,
+                requestContext: requestContext,
+                prompt: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                prefixEntries: entries,
+                prefixUsage: usage.total,
+                prefixText: earlierText
+            ) {
+                return continuation
+            }
+            let schemaInstructions = session.schemaInstructions(
+                for: requestContext,
+                generating: type,
+                schema: responseSchema.schema,
+                includeSchemaInPrompt: includeSchemaInPrompt
+            )
             let tools =
                 requestContext.tools.isEmpty
                 ? nil : requestContext.tools.map(convertToolToOpenAIFormat)
-            let messages = requestContext.transcript.toOpenAIMessages() + inFlightMessages
+            let messages = openAIMessages(
+                from: requestContext.transcript.saying(schemaInstructions),
+                replacing: entries,
+                with: inFlightMessages,
+                hasDynamicProfile: requestContext.hasDynamicProfile,
+                host: baseURL.host
+            )
             let params = try Responses.createRequestBody(
                 model: model,
                 messages: messages,
                 tools: tools,
                 generating: type,
                 schema: responseSchema.schema,
-                options: options,
+                options: requestContext.options,
                 stream: false
             )
 
             let encoder = JSONEncoder()
             let body = try encoder.encode(params)
-            let resp: Responses.Response = try await httpSession.fetch(
-                .post,
-                url: url,
-                headers: [
-                    "Authorization": "Bearer \(tokenProvider())"
-                ],
+            let resp: Responses.Response = try await transport.fetch(
+                HTTPRequest(method: .post, url: url, headerFields: [.authorization: "Bearer \(tokenProvider())"]),
                 body: body
             )
 
@@ -677,33 +765,36 @@ public struct OpenAILanguageModel: LanguageModel {
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
             lastOutput = resp.output
+            roundText = resp.outputText ?? extractTextFromOutput(resp.output) ?? ""
             if !toolCalls.isEmpty {
                 if let output = resp.output {
                     for msg in output {
                         inFlightMessages.append(OpenAIMessage(role: .raw(rawContent: msg), content: .text("")))
                     }
                 }
-                try toolRounds.record(completed: entries)
-                let resolution = try await resolveToolCalls(
+                try session.recordToolRound(toolRounds, completed: entries)
+                let (callsEntry, resolution) = try await resolveToolCalls(
                     toolCalls,
-                    tools: requestContext.tools,
+                    requestContext: requestContext,
+                    currentRoundEntries: entries,
+                    providerMetadata: assistantContentMetadata(roundText),
                     session: session
                 )
                 switch resolution {
                 case .stop(let calls):
                     if !calls.isEmpty {
-                        entries.append(.toolCalls(Transcript.ToolCalls(calls)))
+                        entries.append(.toolCalls(callsEntry))
                     }
-                    let empty = try emptyResponseContent(for: type)
-                    return LanguageModelSession.Response(
-                        content: empty.content,
-                        rawContent: empty.rawContent,
-                        transcriptEntries: ArraySlice(entries),
-                        usage: usage.value
+                    return try stoppedResponse(
+                        generating: type,
+                        provider: "OpenAI",
+                        transcriptEntries: entries,
+                        requests: usage,
+                        providerMetadata: stoppedResponseContentMetadata
                     )
                 case .invocations(let invocations):
                     if !invocations.isEmpty {
-                        entries.append(.toolCalls(Transcript.ToolCalls(invocations.map { $0.call })))
+                        entries.append(.toolCalls(callsEntry))
 
                         for invocation in invocations {
                             let output = invocation.output
@@ -715,15 +806,13 @@ public struct OpenAILanguageModel: LanguageModel {
                                 )
                             )
                         }
-                        if type == String.self {
-                            earlierText += resp.outputText ?? extractTextFromOutput(resp.output) ?? ""
-                        }
+                        if type == String.self { earlierText += roundText }
                         continue
                     }
                 }
             }
 
-            text = earlierText + (resp.outputText ?? extractTextFromOutput(resp.output) ?? "")
+            text = earlierText + roundText
 
             break
         }
@@ -733,7 +822,8 @@ public struct OpenAILanguageModel: LanguageModel {
                 content: text as! Content,
                 rawContent: GeneratedContent(text),
                 transcriptEntries: ArraySlice(entries),
-                usage: usage.value
+                requests: usage,
+                providerMetadata: responseContentMetadata(text, roundText: roundText)
             )
         }
 
@@ -744,7 +834,7 @@ public struct OpenAILanguageModel: LanguageModel {
                 content: content,
                 rawContent: generatedContent,
                 transcriptEntries: ArraySlice(entries),
-                usage: usage.value
+                requests: usage
             )
         }
         throw OpenAILanguageModelError.noResponseGenerated
@@ -800,14 +890,44 @@ public struct OpenAILanguageModel: LanguageModel {
                 do {
                     var inFlightMessages: [OpenAIMessage] = []
                     var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
-                    var toolRounds = ToolRoundLimit(provider: "OpenAI", options: options)
+                    let toolRounds = session.toolRoundLimit(for: "OpenAI", options: options)
                     while true {
                         try Task.checkCancellation()
-                        let requestContext = session.resolvedRequestContext()
+                        let requestContext = try await session.resolvedRequestContext(
+                            including: session.usesDynamicProfile ? state.entries : [],
+                            options: options
+                        )
+                        if let handoff = session.profileContinuationStream(
+                            ifSelectedModelDiffersFrom: profileRequestIdentity,
+                            requestContext: requestContext,
+                            prompt: prompt,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt,
+                            prefixEntries: state.entries,
+                            prefixUsage: state.requests.total,
+                            prefixText: state.responseText
+                        ) {
+                            for try await snapshot in handoff { continuation.yield(snapshot) }
+                            continuation.finish()
+                            return
+                        }
+                        let schemaInstructions = session.schemaInstructions(
+                            for: requestContext,
+                            generating: type,
+                            schema: responseSchema.schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt
+                        )
                         let tools =
                             requestContext.tools.isEmpty
                             ? nil : requestContext.tools.map(convertToolToOpenAIFormat)
-                        let messages = requestContext.transcript.toOpenAIMessages() + inFlightMessages
+                        let messages = openAIMessages(
+                            from: requestContext.transcript.saying(schemaInstructions),
+                            replacing: state.entries,
+                            with: inFlightMessages,
+                            hasDynamicProfile: requestContext.hasDynamicProfile,
+                            host: baseURL.host
+                        )
                         let params: JSONValue
                         let path: String
                         switch apiVariant {
@@ -819,7 +939,7 @@ public struct OpenAILanguageModel: LanguageModel {
                                 tools: tools,
                                 generating: type,
                                 schema: responseSchema.schema,
-                                options: options,
+                                options: requestContext.options,
                                 stream: true
                             )
                         case .chatCompletions:
@@ -830,25 +950,33 @@ public struct OpenAILanguageModel: LanguageModel {
                                 tools: tools,
                                 generating: type,
                                 schema: responseSchema.schema,
-                                options: options,
+                                options: requestContext.options,
                                 stream: true,
                                 includeUsage: baseURL.host == Self.defaultBaseURL.host
                             )
                         }
                         let body = try JSONEncoder().encode(params)
                         let url = baseURL.appendingPathComponent(path)
-                        let headers = ["Authorization": "Bearer \(tokenProvider())"]
+                        let headers: HTTPFields = [.authorization: "Bearer \(tokenProvider())"]
                         var toolCalls: [OpenAIToolCall] = []
+                        var roundReasoning = ChatCompletionsReasoning(host: baseURL.host)
 
                         switch apiVariant {
                         case .responses:
                             let events: AsyncThrowingStream<OpenAIResponsesServerEvent, any Error> =
-                                httpSession.fetchEventStream(.post, url: url, headers: headers, body: body)
+                                transport.fetchEventStream(
+                                    HTTPRequest(method: .post, url: url, headerFields: headers),
+                                    body: body,
+                                    timeout: responseStartTimeout
+                                )
                             responseEvents: for try await event in events {
                                 switch event {
                                 case .outputTextDelta(let delta):
                                     state.text += delta
-                                    if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                                    let metadata = responseContentMetadata(state.responseText, roundText: state.text)
+                                    if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                        continuation.yield(snapshot)
+                                    }
                                 case .completed(let response):
                                     state.usage.merge(response?.usage?.reportedUsage)
                                     // The completed response contains full tool arguments and
@@ -861,7 +989,10 @@ public struct OpenAILanguageModel: LanguageModel {
                                             )
                                         }
                                     }
-                                    if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                                    let metadata = responseContentMetadata(state.responseText, roundText: state.text)
+                                    if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                        continuation.yield(snapshot)
+                                    }
                                     break responseEvents
                                 case .failed(let failure):
                                     throw OpenAILanguageModelError.streamFailed(
@@ -874,12 +1005,17 @@ public struct OpenAILanguageModel: LanguageModel {
                             }
                         case .chatCompletions:
                             let events: AsyncThrowingStream<OpenAIChatCompletionsChunk, any Error> =
-                                httpSession.fetchEventStream(.post, url: url, headers: headers, body: body)
+                                transport.fetchEventStream(
+                                    HTTPRequest(method: .post, url: url, headerFields: headers),
+                                    body: body,
+                                    timeout: responseStartTimeout
+                                )
                             var calls: [Int: OpenAIStreamedToolCall] = [:]
                             for try await chunk in events {
                                 state.usage.merge(chunk.usage?.reportedUsage)
                                 let delta = chunk.choices.first?.delta
                                 if let piece = delta?.content { state.text += piece }
+                                roundReasoning.add(delta)
                                 for delta in delta?.toolCalls ?? [] {
                                     var call = calls[delta.index] ?? OpenAIStreamedToolCall()
                                     if let id = delta.id { call.id = id }
@@ -897,25 +1033,44 @@ public struct OpenAILanguageModel: LanguageModel {
                             toolCalls = calls.keys.sorted().compactMap { calls[$0]?.toolCall }
                         }
 
-                        guard !toolCalls.isEmpty else { break }
+                        let reasoning = roundReasoning.entry
+                        guard !toolCalls.isEmpty else {
+                            // The final round's reasoning, for the response that follows it.
+                            if let reasoning {
+                                state.entries.append(.reasoning(reasoning))
+                                let metadata = responseContentMetadata(state.responseText, roundText: state.text)
+                                if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    continuation.yield(snapshot)
+                                }
+                            }
+                            break
+                        }
                         try Task.checkCancellation()
-                        try toolRounds.record(completed: state.entries)
-                        switch try await resolveToolCalls(
+                        try session.recordToolRound(toolRounds, completed: state.entries)
+                        if let reasoning {
+                            state.entries.append(.reasoning(reasoning))
+                            try await session.profileDidProduceEntries(
+                                [.reasoning(reasoning)],
+                                requestContext: requestContext,
+                                currentRoundEntries: state.entries
+                            )
+                        }
+                        let (callsEntry, resolution) = try await resolveToolCalls(
                             toolCalls,
-                            tools: requestContext.tools,
+                            requestContext: requestContext,
+                            currentRoundEntries: state.entries,
+                            providerMetadata: assistantContentMetadata(state.text),
                             session: session
-                        ) {
-                        case .stop(let calls):
-                            state.entries.append(
-                                .toolCalls(
-                                    Transcript.ToolCalls(
-                                        calls,
-                                        providerMetadata: apiVariant == .chatCompletions
-                                            ? assistantContentMetadata(state.text) : nil
-                                    )
+                        )
+                        switch resolution {
+                        case .stop:
+                            state.entries.append(.toolCalls(callsEntry))
+                            continuation.yield(
+                                try state.stoppedSnapshot(
+                                    provider: "OpenAI",
+                                    providerMetadata: responseContentMetadata(state.responseText, roundText: "")
                                 )
                             )
-                            continuation.yield(try state.stoppedSnapshot())
                             continuation.finish()
                             return
                         case .invocations(let invocations):
@@ -923,14 +1078,12 @@ public struct OpenAILanguageModel: LanguageModel {
                                 continuation.finish()
                                 return
                             }
-                            let calls = Transcript.ToolCalls(
-                                invocations.map(\.call),
-                                providerMetadata: apiVariant == .chatCompletions
-                                    ? assistantContentMetadata(state.text) : nil
-                            )
+                            let calls = callsEntry
                             state.entries.append(.toolCalls(calls))
                             if apiVariant == .chatCompletions {
-                                inFlightMessages.append(toolCallsMessage(calls))
+                                inFlightMessages.append(
+                                    toolCallsMessage(calls, reasoning: reasoning, host: baseURL.host)
+                                )
                             }
                             for invocation in invocations {
                                 state.entries.append(.toolOutput(invocation.output))
@@ -944,9 +1097,7 @@ public struct OpenAILanguageModel: LanguageModel {
                         }
                         // This round's text now goes with its tool calls, so a response that
                         // ends here has no text of its own to replay.
-                        let metadata =
-                            apiVariant == .chatCompletions
-                            ? responseContentMetadata(state.responseText, roundText: "") : nil
+                        let metadata = responseContentMetadata(state.responseText, roundText: "")
                         if let snapshot = state.snapshot(providerMetadata: metadata) { continuation.yield(snapshot) }
                         state.beginNextRound()
                     }
@@ -986,10 +1137,14 @@ private enum ChatCompletions {
 
         if let tools {
             body["tools"] = .array(tools.map { $0.jsonValue(for: .chatCompletions) })
+            // Sent only with tools. `extraBody` can override it.
+            if let toolCallingMode = options.toolCallingMode {
+                body["tool_choice"] = .string(toolCallingMode.kind.openAIToolChoice)
+            }
         }
 
         if type != String.self {
-            let jsonSchemaValue = try schema.toJSONValueForOpenAIStrictMode()
+            let jsonSchemaValue = try schema.strictModeJSONValue()
             body["response_format"] = .object([
                 "type": .string("json_schema"),
                 "json_schema": .object([
@@ -1108,12 +1263,28 @@ private enum ChatCompletions {
             let content: String?
             let refusal: String?
             let toolCalls: [OpenAIToolCall]?
+            let reasoning: String?
+            let reasoningContent: String?
+            let reasoningDetails: JSONValue?
 
             private enum CodingKeys: String, CodingKey {
                 case role
                 case content
                 case refusal
                 case toolCalls = "tool_calls"
+                case reasoning
+                case reasoningContent = "reasoning_content"
+                case reasoningDetails = "reasoning_details"
+            }
+
+            /// The message's reasoning as a transcript entry, from the API at `host`.
+            func reasoningEntry(host: String?) -> Transcript.Reasoning? {
+                ChatCompletionsReasoning(
+                    reasoning: reasoning,
+                    reasoningContent: reasoningContent,
+                    details: reasoningDetails.map { [$0] } ?? [],
+                    host: host
+                ).entry
             }
         }
     }
@@ -1204,6 +1375,10 @@ private enum Responses {
                     messageRole == "assistant",
                     case .array(let assistantToolCalls) = assistantMessageObject["tool_calls"]
                 {
+                    // The round's text goes before its calls, as a message of its own.
+                    if case .string(let text) = assistantMessageObject["content"], !text.isEmpty {
+                        outputs.append(assistantInputItem(text: text))
+                    }
                     for assistantToolCall in assistantToolCalls {
                         if case .object(let toolCallObject) = assistantToolCall,
                             case .string(let toolCallID) = toolCallObject["id"],
@@ -1239,17 +1414,22 @@ private enum Responses {
                 }
 
             case .assistant:
-                break
+                let text = msg.responsesAssistantText
+                if !text.isEmpty { outputs.append(assistantInputItem(text: text)) }
             }
         }
         body["input"] = .array(outputs)
 
         if let tools {
             body["tools"] = .array(tools.map { $0.jsonValue(for: .responses) })
+            // Sent only with tools. `extraBody` can override it.
+            if let toolCallingMode = options.toolCallingMode {
+                body["tool_choice"] = .string(toolCallingMode.kind.openAIToolChoice)
+            }
         }
 
         if type != String.self {
-            let jsonSchemaValue = try schema.toJSONValueForOpenAIStrictMode()
+            let jsonSchemaValue = try schema.strictModeJSONValue()
             body["text"] = .object([
                 "format": .object([
                     "type": .string("json_schema"),
@@ -1339,6 +1519,16 @@ private enum Responses {
         return .object(body)
     }
 
+    /// An assistant message as an input item, in the `EasyInputMessage` form.
+    /// This form takes string content, without the `id` and `status` of an output message.
+    private static func assistantInputItem(text: String) -> JSONValue {
+        .object([
+            "type": .string("message"),
+            "role": .string("assistant"),
+            "content": .string(text),
+        ])
+    }
+
     struct Response: Decodable, Sendable {
         let id: String
         let output: [JSONValue]?
@@ -1366,26 +1556,6 @@ private enum Responses {
 
 // MARK: - Supporting Types
 
-/// Key under which the assistant's text for a Chat Completions tool-call round is kept in
-/// ``Transcript/ToolCalls/providerMetadata``.
-private let assistantContentMetadataKey = "openai.content"
-
-private func assistantContentMetadata(_ text: String?) -> [String: String]? {
-    guard let text, !text.isEmpty else { return nil }
-    return [assistantContentMetadataKey: text]
-}
-
-/// The text that a Chat Completions string response replays, kept in
-/// ``Transcript/Response/providerMetadata`` when it differs from the response's content.
-///
-/// A string response includes the text of every tool round,
-/// but replay already sends each round's text with that round's calls.
-/// The response keeps only the final round's text,
-/// so replay sends each piece of text once, as the requests in flight did.
-private func responseContentMetadata(_ responseText: String, roundText: String) -> [String: String]? {
-    responseText == roundText ? nil : [assistantContentMetadataKey: roundText]
-}
-
 /// The assistant message that carries a round of tool calls.
 ///
 /// Built from the transcript's calls both for the round in flight and when the history is
@@ -1396,8 +1566,14 @@ private func responseContentMetadata(_ responseText: String, roundText: String) 
 ///
 /// The model's text from this round is stored on the transcript's `ToolCalls`, so replay
 /// sends the same `content` as the in-flight request, including when that text is empty
-/// (both paths send `null`).
-private func toolCallsMessage(_ calls: Transcript.ToolCalls) -> OpenAIMessage {
+/// (both paths send `null`). Its reasoning is the transcript's reasoning entry before the
+/// calls (``ChatCompletionsReasoning``), sent back the same way on both paths, when the
+/// request goes to `host`, the API that wrote it.
+private func toolCallsMessage(
+    _ calls: Transcript.ToolCalls,
+    reasoning: Transcript.Reasoning? = nil,
+    host: String? = nil
+) -> OpenAIMessage {
     let text = calls.providerMetadata?[assistantContentMetadataKey]
     let toolCalls: [JSONValue] = calls.map { call in
         .object([
@@ -1409,12 +1585,13 @@ private func toolCallsMessage(_ calls: Transcript.ToolCalls) -> OpenAIMessage {
             ]),
         ])
     }
-    let message: JSONValue = .object([
+    var message: [String: JSONValue] = [
         "role": .string("assistant"),
         "content": text.map { .string($0) } ?? .null,
         "tool_calls": .array(toolCalls),
-    ])
-    return OpenAIMessage(role: .raw(rawContent: message), content: .text(""))
+    ]
+    message.merge(ChatCompletionsReasoning(reasoning, sentTo: host).fields) { current, _ in current }
+    return OpenAIMessage(role: .raw(rawContent: .object(message)), content: .text(""))
 }
 
 /// The content's JSON with its keys sorted, so the same arguments are always the same bytes.
@@ -1427,10 +1604,125 @@ private func stableJSON(_ content: GeneratedContent) -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
+/// The reasoning a Chat Completions provider returns on an assistant message, in whichever
+/// fields it uses: `reasoning_content` (DeepSeek), or `reasoning` and `reasoning_details`
+/// (OpenRouter, Vercel AI Gateway). OpenAI's own API returns none.
+///
+/// It's kept in the transcript as a reasoning entry, just before the tool calls or response
+/// of the message it came with, and sent back on that message as received: in the tool loop,
+/// and whenever the transcript is replayed. Both requests build the message from the entry,
+/// so they stay the same, and a prompt cache keeps matching. DeepSeek requires this: when a
+/// request has tools, every earlier assistant message must carry its `reasoning_content`,
+/// including ones without tool calls, or the request fails with a 400. Other providers
+/// accept the fields, and the model keeps its train of thought between rounds.
+///
+/// The fields are stored as received in the entry's metadata — `reasoning_details` as its
+/// JSON text — and the reasoning text is the entry's segment, for display.
+///
+/// Hosts that serve Chat Completions don't agree on these fields: Groq rejects `reasoning`
+/// on an assistant message, and Mistral rejects `reasoning_content`. So the entry records the
+/// host of the API that wrote it, and the fields go back only to that host. A transcript
+/// carried to another one replays the messages without them.
+private struct ChatCompletionsReasoning {
+    private enum Field {
+        static let reasoning = "reasoning"
+        static let reasoningContent = "reasoning_content"
+        static let reasoningDetails = "reasoning_details"
+        /// Metadata only: the host of the API that wrote the reasoning.
+        static let host = "host"
+    }
+
+    private var reasoning = ""
+    private var reasoningContent = ""
+    /// The `reasoning_details` arrays received, in order; streamed chunks each carry some.
+    private var details: [JSONValue] = []
+    private var host = ""
+
+    /// Reasoning to collect from a stream from the API at `host`.
+    init(host: String?) {
+        self.host = host ?? ""
+    }
+
+    init(reasoning: String?, reasoningContent: String?, details: [JSONValue], host: String?) {
+        self.reasoning = reasoning ?? ""
+        self.reasoningContent = reasoningContent ?? ""
+        self.details = details
+        self.host = host ?? ""
+    }
+
+    /// The fields kept in `entry`, for a request to `host`: empty for a missing entry,
+    /// another provider's, or one written by another host.
+    init(_ entry: Transcript.Reasoning?, sentTo host: String?) {
+        guard let entry, entry.origin == .chatCompletions else { return }
+        func string(_ key: String) -> String { (try? entry.metadata[key]?.value(String.self)) ?? "" }
+        guard let host, !host.isEmpty, string(Field.host) == host else { return }
+        self.host = host
+        reasoning = string(Field.reasoning)
+        reasoningContent = string(Field.reasoningContent)
+        let json = string(Field.reasoningDetails)
+        if !json.isEmpty, let value = try? JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)) {
+            details = [value]
+        }
+    }
+
+    /// Adds a streamed chunk's reasoning. Text arrives in pieces, and `reasoning_details` in
+    /// arrays to concatenate in order (OpenRouter's streaming).
+    mutating func add(_ delta: OpenAIChatCompletionsChunk.Choice.Delta?) {
+        guard let delta else { return }
+        reasoning += delta.reasoning ?? ""
+        reasoningContent += delta.reasoningContent ?? ""
+        if let piece = delta.reasoningDetails { details.append(piece) }
+    }
+
+    /// The details as one array, as a provider expects them back.
+    private var detailsValue: JSONValue? {
+        var items: [JSONValue] = []
+        for value in details {
+            if case .array(let array) = value { items += array } else { items.append(value) }
+        }
+        return items.isEmpty ? nil : .array(items)
+    }
+
+    /// A reasoning entry for the transcript; `nil` when the message had no reasoning.
+    var entry: Transcript.Reasoning? {
+        var metadata: [String: GeneratedContent] = [:]
+        if !reasoning.isEmpty { metadata[Field.reasoning] = GeneratedContent(reasoning) }
+        if !reasoningContent.isEmpty { metadata[Field.reasoningContent] = GeneratedContent(reasoningContent) }
+        if let detailsValue, let data = try? JSONEncoder().encode(detailsValue) {
+            metadata[Field.reasoningDetails] = GeneratedContent(String(decoding: data, as: UTF8.self))
+        }
+        guard !metadata.isEmpty else { return nil }
+        if !host.isEmpty { metadata[Field.host] = GeneratedContent(host) }
+        let id = UUID().uuidString
+        let text = reasoningContent.isEmpty ? reasoning : reasoningContent
+        return Transcript.Reasoning(
+            id: id,
+            origin: .chatCompletions,
+            metadata: metadata,
+            segments: text.isEmpty ? [] : [.text(.init(id: id + ":text", content: text))]
+        )
+    }
+
+    /// The fields to send back on the assistant message.
+    var fields: [String: JSONValue] {
+        var fields: [String: JSONValue] = [:]
+        if !reasoning.isEmpty { fields[Field.reasoning] = .string(reasoning) }
+        if !reasoningContent.isEmpty { fields[Field.reasoningContent] = .string(reasoningContent) }
+        if let detailsValue { fields[Field.reasoningDetails] = detailsValue }
+        return fields
+    }
+}
+
 extension Transcript {
-    fileprivate func toOpenAIMessages() -> [OpenAIMessage] {
+    /// The transcript as messages for a request to the API at `host`.
+    fileprivate func toOpenAIMessages(host: String?) -> [OpenAIMessage] {
         var messages = [OpenAIMessage]()
-        for item in self {
+        // A Chat Completions reasoning entry goes back on the assistant message right after
+        // it, when the request goes to the host that wrote it.
+        var pendingReasoning: Transcript.Reasoning?
+        for item in replayEntries {
+            let reasoning = pendingReasoning
+            pendingReasoning = nil
             switch item {
             case .instructions(let instructions):
                 messages.append(
@@ -1446,22 +1738,20 @@ extension Transcript {
                         content: .blocks(convertSegmentsToOpenAIBlocks(prompt.segments))
                     )
                 )
-            case .reasoning:
-                // Keep display history in the transcript without sending unsupported replay state.
+            case .reasoning(let entry):
+                // Other providers' and hosts' reasoning stays display history.
+                pendingReasoning = entry
                 continue
             case .response(let response):
-                let segments =
-                    response.providerMetadata?[assistantContentMetadataKey].map {
-                        [Transcript.Segment.text(.init(content: $0))]
-                    } ?? response.segments
                 messages.append(
                     .init(
                         role: .assistant,
-                        content: .blocks(convertSegmentsToOpenAIBlocks(segments))
+                        content: .blocks(convertSegmentsToOpenAIBlocks(response.segments)),
+                        reasoning: ChatCompletionsReasoning(reasoning, sentTo: host).fields
                     )
                 )
             case .toolCalls(let toolCalls):
-                messages.append(toolCallsMessage(toolCalls))
+                messages.append(toolCallsMessage(toolCalls, reasoning: reasoning, host: host))
             case .toolOutput(let toolOutput):
                 messages.append(
                     .init(
@@ -1497,6 +1787,24 @@ private struct OpenAIMessage: Hashable, Codable, Sendable {
 
     let role: Role
     let content: Content
+    /// Reasoning fields sent back on an assistant message (``ChatCompletionsReasoning``).
+    var reasoning: [String: JSONValue] = [:]
+
+    /// The message's content as the Responses API's text-only assistant content,
+    /// with an `<image>` placeholder for each image, as in tool outputs.
+    var responsesAssistantText: String {
+        switch content {
+        case .text(let text):
+            return text
+        case .blocks(let blocks):
+            return blocks.map { block in
+                switch block {
+                case .text(let text): return text
+                case .imageURL: return "<image>"
+                }
+            }.joined(separator: "\n")
+        }
+    }
 
     func contentAsJsonValue(for apiVariant: OpenAILanguageModel.APIVariant) -> JSONValue {
         switch content {
@@ -1539,10 +1847,14 @@ private struct OpenAIMessage: Hashable, Codable, Sendable {
             }
 
         case .system, .user, .assistant:
-            return .object([
+            var message: [String: JSONValue] = [
                 "role": .string(role.description),
                 "content": contentAsJsonValue(for: apiVariant),
-            ])
+            ]
+            if apiVariant == .chatCompletions {
+                message.merge(reasoning) { current, _ in current }
+            }
+            return .object(message)
         }
     }
 
@@ -1610,8 +1922,9 @@ private func convertSegmentsToOpenAIBlocks(_ segments: [Transcript.Segment]) -> 
 private func convertSegmentsToToolContentString(_ segments: [Transcript.Segment]) -> String {
     // Tool message content must be string (or text-only parts) per API spec.
     // String is used for broad provider compatibility.
-    // Image segments are intentionally omitted because tool outputs only support text.
-    segments.compactMap { segment in
+    // Tool outputs only support text,
+    // so an image segment becomes an `<image>` placeholder at its position.
+    segments.map { segment in
         switch segment {
         case .text(let textSegment):
             return textSegment.content
@@ -1621,7 +1934,7 @@ private func convertSegmentsToToolContentString(_ segments: [Transcript.Segment]
             default: return structuredSegment.content.jsonString
             }
         case .image:
-            return nil
+            return "<image>"
         }
     }.joined(separator: "\n")
 }
@@ -1750,10 +2063,15 @@ private struct OpenAIChatCompletionsChunk: Decodable, Sendable {
             let role: String?
             let content: String?
             let toolCalls: [OpenAIStreamedToolCall.Delta]?
+            let reasoning: String?
+            let reasoningContent: String?
+            let reasoningDetails: JSONValue?
 
             enum CodingKeys: String, CodingKey {
-                case role, content
+                case role, content, reasoning
                 case toolCalls = "tool_calls"
+                case reasoningContent = "reasoning_content"
+                case reasoningDetails = "reasoning_details"
             }
         }
         let delta: Delta
@@ -1802,18 +2120,11 @@ private enum OpenAIToolResolutionOutcome {
 
 private func resolveToolCalls(
     _ toolCalls: [OpenAIToolCall],
-    tools: [any Tool],
+    requestContext: LanguageModelSession.RequestContext,
+    currentRoundEntries: [Transcript.Entry],
+    providerMetadata: [String: String]? = nil,
     session: LanguageModelSession
-) async throws -> OpenAIToolResolutionOutcome {
-    if toolCalls.isEmpty { return .invocations([]) }
-
-    var toolsByName: [String: any Tool] = [:]
-    for tool in tools {
-        if toolsByName[tool.name] == nil {
-            toolsByName[tool.name] = tool
-        }
-    }
-
+) async throws -> (calls: Transcript.ToolCalls, outcome: OpenAIToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
     transcriptCalls.reserveCapacity(toolCalls.count)
     for call in toolCalls {
@@ -1829,85 +2140,40 @@ private func resolveToolCalls(
         )
     }
 
-    if let delegate = session.toolExecutionDelegate {
-        await delegate.didGenerateToolCalls(transcriptCalls, in: session)
+    let callsEntry = Transcript.ToolCalls(transcriptCalls, providerMetadata: providerMetadata)
+    let entries = currentRoundEntries + [.toolCalls(callsEntry)]
+    switch try await session.resolveProfileToolCalls(
+        transcriptCalls,
+        requestContext: requestContext,
+        currentRoundEntries: entries
+    ) {
+    case .stop(let calls):
+        return (callsEntry, .stop(calls: calls))
+    case .invocations(let invocations):
+        return (
+            callsEntry,
+            .invocations(invocations.map { .init(call: $0.call, output: $0.output) })
+        )
     }
-
-    guard !transcriptCalls.isEmpty else { return .invocations([]) }
-
-    var decisions: [ToolExecutionDecision] = []
-    decisions.reserveCapacity(transcriptCalls.count)
-
-    if let delegate = session.toolExecutionDelegate {
-        for call in transcriptCalls {
-            let decision = await delegate.toolCallDecision(for: call, in: session)
-            if case .stop = decision {
-                return .stop(calls: transcriptCalls)
-            }
-            decisions.append(decision)
-        }
-    } else {
-        decisions = Array(repeating: .execute, count: transcriptCalls.count)
-    }
-
-    var results: [OpenAIToolInvocationResult] = []
-    results.reserveCapacity(transcriptCalls.count)
-
-    for (index, call) in transcriptCalls.enumerated() {
-        switch decisions[index] {
-        case .stop:
-            // This branch should be unreachable because `.stop` returns during decision collection.
-            // Keep it as a defensive guard in case that logic changes.
-            return .stop(calls: transcriptCalls)
-        case .provideOutput(let segments):
-            let output = Transcript.ToolOutput(
-                id: call.id,
-                toolName: call.toolName,
-                segments: segments
-            )
-            if let delegate = session.toolExecutionDelegate {
-                await delegate.didExecuteToolCall(call, output: output, in: session)
-            }
-            results.append(OpenAIToolInvocationResult(call: call, output: output))
-        case .execute:
-            guard let tool = toolsByName[call.toolName] else {
-                let message = Transcript.Segment.text(.init(content: "Tool not found: \(call.toolName)"))
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: call.toolName,
-                    segments: [message]
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(OpenAIToolInvocationResult(call: call, output: output))
-                continue
-            }
-
-            do {
-                let segments = try await tool.makeOutputSegments(from: call.arguments)
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: tool.name,
-                    segments: segments
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(OpenAIToolInvocationResult(call: call, output: output))
-            } catch {
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didFailToolCall(call, error: error, in: session)
-                }
-                throw LanguageModelSession.ToolCallError(tool: tool, underlyingError: error)
-            }
-        }
-    }
-
-    return .invocations(results)
 }
 
 // MARK: - Converters
+
+private func openAIMessages(
+    from transcript: Transcript,
+    replacing currentRoundEntries: [Transcript.Entry],
+    with continuation: [OpenAIMessage],
+    hasDynamicProfile: Bool,
+    host: String?
+) -> [OpenAIMessage] {
+    toolContinuationMessages(
+        from: transcript,
+        replacing: currentRoundEntries,
+        with: continuation,
+        hasDynamicProfile: hasDynamicProfile,
+        convert: { $0.toOpenAIMessages(host: host) }
+    )
+}
 
 private func convertToolToOpenAIFormat(_ tool: any Tool) -> OpenAITool {
     // Prefer passing through a JSONSchema value built from GenerationSchema
@@ -1928,19 +2194,6 @@ private func convertToolToOpenAIFormat(_ tool: any Tool) -> OpenAITool {
         rawParameters: rawParameters
     )
     return OpenAITool(type: "function", function: fn)
-}
-
-private func emptyResponseContent<Content: Generable>(
-    for type: Content.Type
-) throws -> (content: Content, rawContent: GeneratedContent) {
-    if type == String.self {
-        let raw = GeneratedContent("")
-        return ("" as! Content, raw)
-    }
-
-    let raw = GeneratedContent(properties: [:])
-    let content = try type.init(raw)
-    return (content, raw)
 }
 
 private func toGeneratedContent(_ jsonString: String?) throws -> GeneratedContent {
@@ -2119,38 +2372,6 @@ public enum OpenAILanguageModelError: LocalizedError {
         case .streamFailed(let code, let message):
             return streamFailureDescription(code: code, message: message)
         }
-    }
-}
-
-// MARK: - OpenAI Schema Helpers
-
-private extension GenerationSchema {
-    /// Converts this schema to a JSONValue with OpenAI strict mode requirements applied.
-    ///
-    /// OpenAI strict mode requires:
-    /// 1. `additionalProperties: false` at the root
-    /// 2. All properties (including optional ones) listed in `required`
-    func toJSONValueForOpenAIStrictMode() throws -> JSONValue {
-        // OpenAI's structured outputs don't support `const`.
-        let jsonSchema = try inlinedJSONSchema(omitAdditionalProperties: false, constantsAsEnums: true)
-        var jsonSchemaValue = try JSONValue(jsonSchema)
-
-        if case .object(var schemaObj) = jsonSchemaValue {
-            schemaObj["additionalProperties"] = .bool(false)
-
-            if case .object(let properties)? = schemaObj["properties"],
-                !properties.isEmpty
-            {
-                // OpenAI strict mode requires all properties to be listed as required,
-                // even if the underlying schema marks them optional.
-                let allPropertyNames = Array(properties.keys).sorted()
-                schemaObj["required"] = .array(allPropertyNames.map { .string($0) })
-            }
-
-            jsonSchemaValue = .object(schemaObj)
-        }
-
-        return jsonSchemaValue
     }
 }
 

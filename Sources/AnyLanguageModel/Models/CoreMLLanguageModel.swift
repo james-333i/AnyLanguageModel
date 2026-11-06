@@ -141,7 +141,7 @@
             if let chatTemplateHandler = chatTemplateHandler {
                 // Use chat template handler with optional tools
                 let messages = chatTemplateHandler(requestContext.instructions, prompt)
-                let toolSpecs: [ToolSpec]? = toolsHandler?(requestContext.tools)
+                let toolSpecs: [ToolSpec]? = toolsHandler?(options.toolsOffered(from: requestContext.tools))
                 tokens = try tokenizer.applyChatTemplate(messages: messages, tools: toolSpecs)
             } else {
                 // Fall back to direct tokenizer encoding
@@ -216,7 +216,7 @@
             options: GenerationOptions
         ) -> sending LanguageModelSession.ResponseStream<Content> where Content: Generable {
             guard type == String.self else {
-                return streamStructuredResponse {
+                return streamStructuredResponse(within: session) {
                     try await self.respond(
                         within: session,
                         to: prompt,
@@ -242,7 +242,9 @@
                         if let chatTemplateHandler = chatTemplateHandler {
                             // Use chat template handler with optional tools
                             let messages = chatTemplateHandler(requestContext.instructions, prompt)
-                            let toolSpecs: [ToolSpec]? = toolsHandler?(requestContext.tools)
+                            let toolSpecs: [ToolSpec]? = toolsHandler?(
+                                options.toolsOffered(from: requestContext.tools)
+                            )
                             tokens = try tokenizer.applyChatTemplate(messages: messages, tools: toolSpecs)
                         } else {
                             // Fall back to direct tokenizer encoding
@@ -413,6 +415,7 @@
 
             let promptTokens = try structuredPromptTokens(
                 requestContext: requestContext,
+                tools: options.toolsOffered(from: requestContext.tools),
                 prompt: prompt,
                 schema: schema,
                 includeSchemaInPrompt: includeSchemaInPrompt
@@ -450,6 +453,7 @@
 
         private func structuredPromptTokens(
             requestContext: LanguageModelSession.RequestContext,
+            tools: [any Tool],
             prompt: Prompt,
             schema: GenerationSchema,
             includeSchemaInPrompt: Bool
@@ -457,56 +461,24 @@
             if let chatTemplateHandler = chatTemplateHandler {
                 var messages = chatTemplateHandler(requestContext.instructions, prompt)
                 if includeSchemaInPrompt {
-                    let schemaPrompt = schemaPrompt(for: schema)
+                    let schemaPrompt = schema.schemaPrompt()
                     if !schemaPrompt.isEmpty {
                         messages.insert(["role": "system", "content": schemaPrompt], at: 0)
                     }
                 }
-                let toolSpecs: [ToolSpec]? = toolsHandler?(requestContext.tools)
+                let toolSpecs: [ToolSpec]? = toolsHandler?(tools)
                 return try tokenizer.applyChatTemplate(messages: messages, tools: toolSpecs)
             }
 
             var text = prompt.description
             if includeSchemaInPrompt {
-                let schemaPrompt = schemaPrompt(for: schema)
+                let schemaPrompt = schema.schemaPrompt()
                 if !schemaPrompt.isEmpty {
                     text = "\(schemaPrompt)\n\n\(text)"
                 }
             }
             return tokenizer.encode(text: text)
         }
-
-        private func schemaPrompt(for schema: GenerationSchema) -> String {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            guard
-                let data = try? encoder.encode(schema),
-                let jsonSchema = try? JSONDecoder().decode(JSONSchema.self, from: data),
-                let schemaJSON = String(data: data, encoding: .utf8)
-            else {
-                return schema.schemaPrompt()
-            }
-
-            var header = "Respond with valid JSON matching this \(jsonSchema.typeName) schema"
-            if let description = jsonSchema.description, !description.isEmpty {
-                header += " (\(description))"
-            }
-
-            if let constValue = jsonSchema.const,
-                let data = try? encoder.encode(constValue),
-                let constString = String(data: data, encoding: .utf8)
-            {
-                header += ". Expected value: \(constString)"
-            } else if let enumValues = jsonSchema.enum, !enumValues.isEmpty,
-                let data = try? encoder.encode(enumValues),
-                let enumString = String(data: data, encoding: .utf8)
-            {
-                header += ". Allowed values: \(enumString)"
-            }
-
-            return "\(header):\n\(schemaJSON)"
-        }
-
         private struct CoreMLTokenBackend: TokenBackend {
             let model: Models.LanguageModel
             let tokenizer: any Tokenizer

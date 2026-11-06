@@ -88,8 +88,14 @@ session.toolExecutionDelegate = ToolExecutionObserver()
 
 ## Requirements
 
-- Swift 6.3+ (Xcode 26.4+)
-- iOS 17.0+ / macOS 14.0+ / visionOS 1.0+ / Linux
+- Swift 6.3+ (Xcode 26.4+);
+  `PrivateCloudComputeLanguageModel` and `FoundationLanguageModel`
+  compile only with Swift 6.4+ (Xcode 27+) and aren't available on tvOS
+- iOS 17.0+ / macOS 14.0+ / tvOS 17.0+ / watchOS 10.0+ / visionOS 1.0+ / Linux / WASI
+- `SystemLanguageModel` isn't available on watchOS,
+  and is available on tvOS only with Swift 6.3
+- On WASI, remote models need [a transport that you provide](#transports-on-wasi)
+- CI builds watchOS with Xcode 27 and WASI with Swift 6.4
 
 ## Installation
 
@@ -97,7 +103,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.0.0")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.2.0")
 ]
 ```
 
@@ -116,6 +122,9 @@ This results in smaller binary sizes and faster build times.
   (depends on `ml-explore/mlx-swift-lm`)
 - `Llama`: Enables llama.cpp support
   (requires `mattt/llama.swift`)
+- `AsyncHTTPClient`: Sends remote models' requests with AsyncHTTPClient
+  instead of `URLSession`
+  (depends on `swift-server/async-http-client`)
 
 By default, no traits are enabled.
 To enable specific traits, specify them in your package's dependencies:
@@ -125,7 +134,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "1.0.0",
+        from: "1.2.0",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -142,12 +151,12 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "1.0.0",
+>         from: "1.2.0",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
->     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"), // CoreML
->     .package(url: "https://github.com/ml-explore/mlx-swift-lm", from: "2.25.5"),       // MLX
->     .package(url: "https://github.com/mattt/llama.swift", from: "2.0.0"),              // Llama
+>     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
+>     .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.32.3")), // MLX
+>     .package(url: "https://github.com/mattt/llama.swift", .upToNextMajor(from: "2.10549.0")),    // Llama
 > ]
 > ```
 >
@@ -384,36 +393,62 @@ pass the model's multimodal projector with `mmprojPath:`.
 
 ### Prompt attachments
 
-Image attachments use the Foundation Models 27 prompt construction syntax:
+Image attachments use the Foundation Models 27 prompt construction syntax,
+including ordinary Tool outputs:
 
 ```swift
-let prompt = Prompt {
-    "Describe this image"
-    Attachment(imageURL: fileURL)
+func call(arguments: Arguments) async throws -> Prompt {
+    Prompt {
+        "Image read from the selected file"
+        Attachment(imageURL: fileURL)
+    }
 }
 ```
 
 On Apple platforms, `Attachment(CGImage, orientation:)` retains typed image
-content and orientation. Prompt builders preserve the order of text and images,
-and the OS 26 compatibility transcript continues to store images using its
-existing `Transcript.Segment.image` Codable representation.
+content and orientation. Prompts, builders, and Tool outputs preserve the order
+of text and images, and the OS 26 compatibility transcript continues to store
+images using its existing `Transcript.Segment.image` Codable representation.
 
 `SystemLanguageModel` and `FoundationLanguageModel` bridge prompt attachments
 to Foundation Models only in apps built with Swift 6.4 or later
 that run on macOS, iOS, or visionOS 27 or later.
 On earlier runtimes, and on tvOS and watchOS,
 they throw an error when a prompt has an attachment.
+An image in a Tool output follows the same conditions:
+it goes to Foundation Models as an attachment,
+and otherwise the tool call throws the same error.
 The system bridge requires local file URLs; other provider adapters retain URL
 images in their existing transcript representation.
 
-This first compatibility surface covers prompt `CGImage` and `imageURL`
-attachments. Tool outputs, instruction attachments, labels, `CIImage`, pixel
-buffers, and newer data attachments remain outside this change.
+Ordinary Tool outputs read local image files once when the output is created,
+and retain the image bytes and MIME type in the compatibility transcript.
+Continuations and saved transcript replay therefore do not depend on the original
+file remaining at its URL. Remote image URLs are retained without downloading.
+
+Gemini supports images in Tool function responses only with Gemini 3 and later.
+In Gemini Tool outputs, remote image URLs are sent as text at their original
+position without downloading the image; the transcript retains the image segment.
+
+In Tool outputs, an image type that the API doesn't take is sent as `<image>` text:
+Anthropic takes JPEG, PNG, GIF, and WebP,
+and Gemini takes PNG, JPEG, and WebP.
+In an Anthropic prompt, a local file with another extension throws an error.
+Ollama takes only image data,
+so it sends any image URL in a prompt, and a remote URL in a Tool output,
+as text without downloading it.
+
+This compatibility surface covers `CGImage` and `imageURL` attachments in
+prompts and ordinary Tool outputs. Instruction attachments, labels, `CIImage`,
+pixel buffers, and newer data attachments remain outside this change.
 
 ### Tool Calling
 
-Tool calling is supported by all providers.
+Tool calling is supported by all providers except Core ML.
 For llama.cpp, it depends on the model's chat format.
+`CoreMLLanguageModel` can render tool definitions into its chat template
+with a `chatTemplateHandler` and a `toolsHandler`,
+but nothing parses or runs a tool call.
 Define tools using the `Tool` protocol and pass them when creating a session:
 
 ```swift
@@ -468,6 +503,23 @@ actor ToolExecutionObserver: ToolExecutionDelegate {
 
 session.toolExecutionDelegate = ToolExecutionObserver()
 ```
+
+When a delegate returns `.stop`,
+the response ends with the tool calls that stopped it.
+`respond` returns an empty value,
+even if the model wrote text before the tool calls:
+`""` for `String`, and otherwise the first of `{}`, `null`, and `[]`
+that decodes as the type.
+After a profile hands the response off to another model,
+a `String` response starts with the text from before the hand-off.
+A stream keeps its last snapshot if that snapshot decodes as the complete type,
+so a `String` stream ends with the text so far.
+Otherwise, a stream also ends with an empty value.
+Structured streams from MLX and llama.cpp follow the rule for `respond`.
+A type that can't be empty, such as one with required properties,
+a number, or a Boolean,
+throws `LanguageModelSession.ToolExecutionStopped` instead,
+with the rounds that ran and the stopped calls in its `transcriptEntries`.
 
 > [!NOTE]
 > Tool execution delegates are an AnyLanguageModel extension.
@@ -537,16 +589,228 @@ let context = ContextOptions(
 )
 ```
 
-Only the models that run through Foundation Models use `toolCallingMode`.
-`SystemLanguageModel`, `PrivateCloudComputeLanguageModel`, and `FoundationLanguageModel`
-pass it to Foundation Models
+A `nil` tool-calling mode, the default, leaves each model's behavior unchanged.
+Each provider handles the three modes as follows:
+
+| Provider | `allowed` | `disallowed` | `required` |
+| --- | --- | --- | --- |
+| `SystemLanguageModel`, `PrivateCloudComputeLanguageModel`, `FoundationLanguageModel` | Passed to Foundation Models | Passed to Foundation Models | Passed to Foundation Models |
+| `OpenAILanguageModel` (both APIs), `OpenResponsesLanguageModel` | `"tool_choice": "auto"` | `"tool_choice": "none"` | `"tool_choice": "required"` |
+| `AnthropicLanguageModel` | `"tool_choice": {"type": "auto"}` | `"tool_choice": {"type": "none"}` | `"tool_choice": {"type": "any"}` |
+| `GeminiLanguageModel` | `functionCallingConfig` mode `AUTO` | `functionCallingConfig` mode `NONE` | `functionCallingConfig` mode `ANY` |
+| `OllamaLanguageModel`, `MLXLanguageModel`, `LlamaLanguageModel` | Tools offered as usual | No tools offered | Not supported: tools offered as usual |
+| `CoreMLLanguageModel` | Tool definitions rendered as usual; no tool runs | No tool definitions rendered | Not supported: tool definitions rendered as usual; no tool runs |
+
+The models that run through Foundation Models pass the mode on
 in apps built with Swift 6.4 or later that run on OS 27 or later,
 and not on tvOS.
-Other providers ignore it.
+Otherwise, they ignore it.
+
+The remote providers send the mode only with a request that has tools,
+because a tool choice applies to the tools in the request.
+For Gemini, server tools such as Google Search don't count:
+the mode applies to the session's tools.
+A provider's own tool-choice option takes precedence over `toolCallingMode`:
+`toolChoice` in the custom options of `AnthropicLanguageModel`
+and `OpenResponsesLanguageModel`,
+and a `tool_choice` key in `extraBody`
+for `OpenAILanguageModel`, `OpenResponsesLanguageModel`, and `AnthropicLanguageModel`.
+
+The `toolChoice` cases that match a tool-calling mode are deprecated;
+set `toolCallingMode` instead:
+
+| `toolCallingMode` | Deprecated `AnthropicLanguageModel` case | Deprecated `OpenResponsesLanguageModel` case |
+| --- | --- | --- |
+| `.allowed` | `.auto` | `.auto` |
+| `.required` | `.any` | `.required` |
+| `.disallowed` | `.disabled` | `.none` |
+
+The deprecated cases still send the same requests.
+To make the model call a specific tool,
+or to restrict it to some of the tools,
+use the cases that remain:
+`.tool(name:)` for `AnthropicLanguageModel`,
+and `.function(name:)` or `.allowedTools(tools:mode:)` for `OpenResponsesLanguageModel`.
+
+Ollama, MLX, llama.cpp, and Core ML have no tool-choice setting.
+They honor `disallowed` by leaving the tools out of the prompt,
+so no tool runs.
+They can't make a model call a tool,
+so they treat `required` like `allowed`.
+
+As in Foundation Models, the mode applies to every request in a response,
+including each request that continues the response after tool calls.
+With `required`, the model keeps calling tools
+until a tool throws an error,
+a `ToolExecutionDelegate` stops the response,
+dynamic instructions remove the tools,
+or a round of tool calls past `maximumToolRounds`
+ends the response with `LanguageModelSession.ToolRoundLimitExceeded`.
+`SystemLanguageModel`, `PrivateCloudComputeLanguageModel`, and `FoundationLanguageModel`
+ignore `maximumToolRounds`,
+so with them, end the loop with a delegate's `.stop`
+or with dynamic instructions that remove the tools.
+Without tools, a `required` request to these models throws a Foundation Models error.
+
+> [!NOTE]
+> Anthropic rejects `{"type": "any"}`
+> with manual extended thinking (`thinking: .enabled(budgetTokens:)`)
+> and on models that don't support forced tool use.
+> See [Forcing tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use).
+
 A transcript keeps the tool-calling mode of each prompt.
 
 No AnyLanguageModel API accepts `ContextOptions` yet,
 so creating one has no effect on a request.
+
+### Dynamic Profiles
+
+`LanguageModelSession.DynamicProfile` mirrors the Foundation Models 27 profile
+API on supported AnyLanguageModel deployment targets. A profile chooses one
+active `Profile` for each actual model request and can change its model,
+instructions, tools, generation options, and transcript
+projection without rebuilding the session:
+
+```swift
+extension SessionPropertyValues {
+    @SessionPropertyEntry var isReviewing = false
+}
+
+struct EditingProfile: LanguageModelSession.DynamicProfile {
+    let model: any LanguageModel
+    @SessionProperty(\.isReviewing) private var isReviewing
+
+    var body: some LanguageModelSession.DynamicProfile {
+        if isReviewing {
+            Profile {
+                Instructions("Review the current draft.")
+                ReviewTool()
+            }
+            .model(model)
+            .temperature(0.1)
+        } else {
+            Profile {
+                Instructions("Help edit the current draft.")
+                EditTool()
+            }
+            .model(model)
+            .temperature(0.7)
+        }
+    }
+}
+
+let session = LanguageModelSession(
+    profile: EditingProfile(model: model),
+    history: savedHistory
+)
+session.properties.isReviewing = true
+```
+
+A profile must set a model with `.model(_:)`.
+Unlike Foundation Models, which falls back to the system language model,
+a request whose active profile sets no model
+throws `LanguageModelSession.DynamicProfileError.missingModel`.
+`init(profile:history:)` keeps a first instructions entry in `history`
+as the base instructions and leaves out any other instructions entries.
+
+Value modifiers use call-site, inner-profile, then outer-profile precedence:
+a non-`nil` generation option passed with a request overrides the profile,
+and otherwise the innermost modifier, closest to the `Profile`, sets the value.
+Lifecycle callbacks accumulate, and the outermost runs first,
+except for `onDeactivate`, where the innermost runs first.
+History transforms also run outermost first,
+and each one receives the entries that the one before it returned.
+When the active profile changes,
+the previous profile's `onDeactivate` actions run,
+then the new profile's `onActivate` actions,
+and then `onPrompt` actions run before the first model request for the prompt.
+`onReasoning` actions run before `onResponse` actions.
+
+A session runs its profile's callbacks and lifecycle actions one at a time,
+even when requests overlap.
+While a callback waits for a request or a response stream,
+other callbacks can run, so captured state can change across that wait.
+A callback that waits for another task
+that makes a request on the same session never finishes.
+
+`historyTransform` changes only the transcript
+projection for that request; `session.transcript` remains the canonical history,
+unless the transform writes to the `history` session property.
+
+When a turn is replayed on OpenAI (both API variants), Open Responses, and Gemini,
+edits to a string response take precedence
+over the text the session stored when it wrote the turn:
+a changed or removed response sends only its current text and the turn's calls.
+Structured responses are the limit.
+Editing or removing one doesn't remove text from that turn's earlier tool rounds,
+which stays in internal metadata on the `toolCalls` entry and is still sent.
+During streaming, a caller may have seen that text in snapshots;
+with `respond`, it never appears.
+To remove it, drop or rebuild the `toolCalls` entry.
+The same limit applies when a transform changes a prompt
+so that a string turn counts as structured,
+and it can apply when a transform removes a later prompt
+but keeps its `toolCalls` entry.
+
+An edit in place also leaves the original text in the metadata of the entry
+or the response in a saved transcript.
+For a string turn, that text isn't sent, but it's still stored.
+A plain `historyTransform` never changes the stored transcript.
+To remove text from it, write `history` with those entries dropped or rebuilt.
+
+`@SessionProperty` exposes isolated session state to profiles, dynamic
+instructions, and tools. The built-in `history` property is writable from a
+profile or lifecycle callback and read-only while dynamic instructions or a Tool
+is active.
+Writing `history` from dynamic instructions or a Tool's `call` stops the process.
+So does reading or writing a `@SessionProperty` anywhere except
+a session's profile, including its callbacks and history transforms,
+its dynamic instructions, and a Tool's `call` during its response.
+For example, calling a Tool's `call` directly,
+reading a property in a Tool's `description`,
+and reading one in a `ToolExecutionDelegate` all stop the process.
+Use `session.properties` in those places.
+
+The five HTTP providers (OpenAI, Open Responses, Anthropic, Gemini, and Ollama)
+evaluate the profile and its history transforms again
+before each request that continues a response after tool calls,
+and run `onToolCall` and `onToolOutput`.
+With these providers, a Tool's `history` property includes
+the tool calls and outputs of the current response, including the Tool's own call.
+
+Create a profile's model outside `body`, as `EditingProfile` does.
+Each model that these providers create has its own identity, which copies share,
+so `.model(OpenAILanguageModel(apiKey: key, model: name))` in `body`
+selects a different model on each evaluation,
+and each continuation hands the response off to the new one.
+With the OpenAI Responses API and Open Responses,
+the next request then leaves out the reasoning item and the function call's `id`.
+
+MLX, llama.cpp, Core ML, Private Cloud Compute, `FoundationLanguageModel`,
+and the system model don't run `onToolCall` or `onToolOutput` yet.
+MLX and llama.cpp evaluate the profile once for each response,
+so their tool rounds use the same instructions, tools, and options,
+and a Tool's `history` property doesn't include the response's tool rounds.
+
+The system model, Private Cloud Compute, and `FoundationLanguageModel`
+run tools in a native Foundation Models session.
+They evaluate the profile and its history transforms again
+before the continuation after a tool round,
+so the continuation uses the new instructions, tools, and transcript projection.
+A continuation that selects another model stays on the native session's model,
+and changed options don't apply to it.
+A Tool's `history` property doesn't include the Tool's own call.
+As with dynamic instructions, the system model supports profiles
+only in apps built with Swift 6.4 or later
+that run on OS 27 or later, and not on tvOS.
+
+External compatibility models that own Tool continuation use
+`resolvedRequestContext(including:options:)`,
+which the `Compatibility` SPI exposes, before every provider request. The
+`including:` entries are the canonical Tool calls and outputs completed in the
+current response but not yet committed to the session transcript. Calls execute
+against the tools in the producing request context; the next resolved context is
+used only for the continuation request.
 
 ### Reasoning in the transcript
 
@@ -556,8 +820,20 @@ A provider can emit `Transcript.Entry.reasoning` through the existing cumulative
 contains a stable `id`, display `segments`, opaque `signature: Data?`, and metadata.
 Treat successive snapshots as updates to the same entries, not new history rows.
 
-The built-in Anthropic provider populates these entries for thinking and redacted
-thinking, in streaming and nonstreaming responses, including tool rounds:
+Three built-in providers populate these entries
+in streaming and nonstreaming responses,
+and send them back to the model in later tool rounds
+and when a session replays its transcript:
+
+- `AnthropicLanguageModel`, for thinking and redacted thinking.
+- `OllamaLanguageModel`, for a model's `thinking`.
+- `OpenAILanguageModel` with the Chat Completions API,
+  for `reasoning_content` (DeepSeek)
+  or `reasoning` and `reasoning_details` (OpenRouter and Vercel AI Gateway).
+  Hosts that serve Chat Completions don't agree on these fields,
+  so an entry goes back only in requests to the host that wrote it.
+
+For example, with Anthropic:
 
 ```swift
 let model = AnthropicLanguageModel(apiKey: apiKey, model: modelID)
@@ -582,9 +858,10 @@ let savedTranscript = try JSONEncoder().encode(session.transcript)
 Choose an Anthropic model and thinking budget that support this configuration.
 Redacted thinking has no display segments. Signatures and metadata are opaque
 replay state; preserve them with the transcript, and do not display them as text.
-The Anthropic adapter can replay its own reasoning entries after Codable restoration.
-When switching providers, adapters that cannot replay reasoning omit those entries
-from their requests; Anthropic likewise skips reasoning from other providers.
+Each of these providers replays only its own reasoning entries,
+including after Codable restoration,
+and skips reasoning from other providers.
+Providers that can't replay reasoning omit those entries from their requests.
 The original reasoning remains in the transcript for display and persistence.
 Anthropic still validates its own replay signatures. CoreML keeps its existing
 prompt-only behavior and does not send transcript history. For structured scalar outputs that
@@ -612,13 +889,17 @@ print("Session total:", session.usage.totalTokenCount)
 OpenAI (Chat Completions and Responses),
 Open Responses, Anthropic, Google Gemini, Ollama,
 MLX, llama.cpp, and Core ML report token usage.
+`SystemLanguageModel`, `PrivateCloudComputeLanguageModel`, and `FoundationLanguageModel`
+also report it in apps built with Swift 6.4 or later
+that run on OS 27 or later, and not on tvOS.
 Counts follow each provider's definitions.
-For providers that support multi-round tool execution,
-response usage includes all tool rounds performed within that response.
+A response that calls tools makes a request for each round.
+As in Foundation Models, `response.usage` reports the final request,
+and `session.usage` counts every request.
 Usage and individual counts are non-optional;
 counts that a provider doesn't report default to zero.
 
-Streaming snapshots carry the latest reported counts,
+Streaming snapshots carry the latest reported counts for the current request,
 which may arrive after the last text update.
 MLX and llama.cpp report totals after each generation round;
 Core ML updates counts as token sequences arrive
@@ -651,6 +932,275 @@ the latest value is kept for each metadata key.
 > [Foundation Models 27 usage API](https://developer.apple.com/documentation/foundationmodels/languagemodelsession/usage-swift.struct).
 > `Codable` and `Equatable` support are AnyLanguageModel extensions.
 
+### HTTP Transport
+
+The remote models
+(OpenAI, Open Responses, Anthropic, Google Gemini, and Ollama)
+send each HTTP request through a transport.
+Pass your own transport as `transport:` when you create a model
+to change how its requests are sent:
+for example, to use custom network settings or a proxy,
+to log or limit requests,
+or to answer requests in tests without a network connection.
+
+By default, a model uses `makeDefaultTransport()`,
+which returns a `URLSession` with the default configuration.
+With the `AsyncHTTPClient` [trait](#package-traits),
+it returns AsyncHTTPClient's shared `HTTPClient` instead.
+On WASI, there's no default transport,
+so instead provide a remote model one of your own
+([see below](#transports-on-wasi)).
+`URLSession` and `HTTPClient` are both transports,
+so you can pass one that you configured:
+
+```swift
+let configuration = URLSessionConfiguration.default
+configuration.timeoutIntervalForRequest = 600 // Give a large model time to load
+
+let model = OllamaLanguageModel(
+    model: "qwen3.5",
+    transport: URLSession(configuration: configuration)
+)
+```
+
+To write your own transport,
+conform a type to `HTTPTransport`
+and implement `send(request:body:timeout:responseHandler:)`.
+The transport sends the request
+and gives the response to `responseHandler`,
+which reads the body as it arrives.
+The request ends when the handler returns.
+This transport prints each request and its response status,
+then passes the request to another transport:
+
+```swift
+import AnyLanguageModel
+import Foundation
+import HTTPTypes
+
+struct LoggingTransport: HTTPTransport {
+    var base: any HTTPTransport = makeDefaultTransport()
+
+    func send<Return>(
+        request: HTTPRequest,
+        body: Data?,
+        timeout: Duration?,
+        responseHandler: (HTTPResponse, HTTPResponseBody) async throws -> Return
+    ) async throws -> Return {
+        print(request.method, request.path ?? "/")
+        return try await base.send(request: request, body: body, timeout: timeout) { response, body in
+            print(response.status)
+            return try await responseHandler(response, body)
+        }
+    }
+}
+
+let model = OpenAILanguageModel(
+    apiKey: ProcessInfo.processInfo.environment["OPENAI_API_KEY"]!,
+    model: "gpt-5.6-luna",
+    transport: LoggingTransport()
+)
+```
+
+`HTTPRequest` and `HTTPResponse` come from Apple's
+[swift-http-types](https://github.com/apple/swift-http-types) package.
+To import `HTTPTypes`,
+add that package's `HTTPTypes` product to your target's dependencies.
+
+A transport gets each HTTP request, not each call to `respond`.
+A response that calls tools makes a request for each round,
+so a transport that limits concurrent requests counts each round separately.
+The documentation comment for `send(request:body:timeout:responseHandler:)`
+gives the rules that every transport must obey,
+such as how to handle cancellation and when not to retry a request.
+
+In tests, a fake transport can answer each request with a fixed response:
+
+```swift
+struct FixedResponseTransport: HTTPTransport {
+    var json: String
+
+    func send<Return>(
+        request: HTTPRequest,
+        body: Data?,
+        timeout: Duration?,
+        responseHandler: (HTTPResponse, HTTPResponseBody) async throws -> Return
+    ) async throws -> Return {
+        let chunks = AsyncStream<Data> { continuation in
+            continuation.yield(Data(json.utf8))
+            continuation.finish()
+        }
+        return try await responseHandler(HTTPResponse(status: .ok), HTTPResponseBody(chunks))
+    }
+}
+
+let model = OllamaLanguageModel(
+    model: "qwen3.5",
+    transport: FixedResponseTransport(json: """
+        {"model": "qwen3.5", "created_at": "2026-01-01T00:00:00Z",
+         "message": {"role": "assistant", "content": "Hello"}, "done": true}
+        """)
+)
+let response = try await LanguageModelSession(model: model).respond(to: "Hi")
+print(response.content) // Hello
+```
+
+When the provider answers with an error status,
+the model throws an `HTTPTransportError`
+with the response's status, headers, and body,
+so you can read a header such as `Retry-After`.
+Known provider error events in an HTTP 200 SSE stream also terminate the stream.
+They throw `HTTPTransportError` with `kind == .providerError`,
+the successful HTTP response, and the failed event's JSON data in `body`.
+Network failures throw the transport's own error,
+such as `URLError` or AsyncHTTPClient's `HTTPClientError`.
+
+Streamed requests give the model's `responseStartTimeout` to the transport
+as the `timeout` of `send(request:body:timeout:responseHandler:)`.
+Set it to give a model more time to start its response,
+such as a local model that loads before its first token,
+or to fail sooner:
+
+```swift
+let model = OllamaLanguageModel(
+    model: "qwen3.5",
+    responseStartTimeout: .seconds(300)
+)
+```
+
+The default is `nil`, and requests that don't stream always pass `nil`.
+With `nil`, the transport decides:
+a `URLSession` uses its configuration's `timeoutIntervalForRequest`,
+and AsyncHTTPClient waits up to 180 seconds for the response to start.
+The two transports apply a timeout differently.
+AsyncHTTPClient applies it only until the response starts.
+A `URLSession` applies it to each pause in the response,
+so it also limits the wait between parts of a stream.
+On Linux, a `URLSession` counts only whole seconds,
+so it rounds a timeout up to the next second.
+Both transports reduce a very large timeout to a value that they can hold,
+so a value such as `.seconds(Int64.max)` sets no practical limit
+and doesn't cause a crash.
+A custom transport decides when its timeout starts,
+so a request that waits for a free slot before it's sent
+doesn't use its time while it waits.
+
+#### Transports on WASI
+
+WASI has no `URLSession` or AsyncHTTPClient,
+so there's no default transport there:
+a remote model created without a `transport:`
+throws an `HTTPTransportError` when it sends a request.
+Instead, write a transport that sends requests through your host.
+For example, in a browser or on Cloudflare Workers,
+a transport can call JavaScript's `fetch`
+with [JavaScriptKit](https://github.com/swiftwasm/JavaScriptKit).
+This one reads each response whole rather than streaming it:
+
+```swift
+import AnyLanguageModel
+import Foundation
+import HTTPTypes
+import JavaScriptEventLoop
+import JavaScriptKit
+
+struct FetchTransport: HTTPTransport {
+    func send<Return>(
+        request: HTTPRequest,
+        body: Data?,
+        timeout: Duration?,
+        responseHandler: (HTTPResponse, HTTPResponseBody) async throws -> Return
+    ) async throws -> Return {
+        guard let url = request.url else {
+            throw HTTPTransportError(kind: .invalidRequest)
+        }
+
+        let headers = JSObject()
+
+        for field in request.headerFields {
+            headers[field.name.rawName] = .string(field.value)
+        }
+        
+        let options = JSObject()
+        options.method = .string(request.method.rawValue)
+        options.headers = .object(headers)
+       
+        if let body {
+            options.body = .string(String(decoding: body, as: UTF8.self))
+        }
+
+        let controller = JSObject.global.AbortController.function!.new()
+        options.signal = controller.signal
+        // `JSObject` isn't `Sendable`, so the cancellation handler
+        // reaches the controller through a `JSRemote`.
+        let remoteController = JSRemote(controller)
+
+        // Abort the `fetch` if its response doesn't start within `timeout`.
+        let timer: JSValue? = timeout.map { timeout in
+            let (seconds, attoseconds) = timeout.components
+            let milliseconds = Double(seconds) * 1_000 + Double(attoseconds) / 1e15
+            return JSObject.global.setTimeout!(controller.abort.function!.bind!(controller), milliseconds)
+        }
+        func clearTimer() {
+            if let timer {
+                _ = JSObject.global.clearTimeout!(timer)
+            }
+        }
+        // Clear the timer when `fetch` fails or is cancelled, too.
+        defer { clearTimer() }
+
+        let (response, text) = try await withTaskCancellationHandler {
+            let fetch = JSObject.global.fetch.function!
+            let response = try await JSPromise(fetch(url.absoluteString, options).object!)!.value.object!
+            clearTimer()
+            let text = try await JSPromise(response.text!().object!)!.value.string!
+            return (response, text)
+        } onCancel: {
+            Task { await remoteController.withJSObject { _ = $0.abort!() } }
+        }
+
+        try Task.checkCancellation()
+
+        var headerFields = HTTPFields()
+        let entries = JSObject.global.Object.function!.fromEntries!(response.headers)
+    
+        for (name, value) in [String: String].construct(from: entries) ?? [:] {
+            if let name = HTTPField.Name(name) {
+                headerFields.append(HTTPField(name: name, value: value))
+            }
+        }
+
+        let (chunks, continuation) = AsyncStream.makeStream(of: Data.self)
+       
+        continuation.yield(Data(text.utf8))
+        continuation.finish()
+       
+        let status = HTTPResponse.Status(code: Int(response.status.number!))
+       
+        return try await responseHandler(
+            HTTPResponse(status: status, headerFields: headerFields),
+            HTTPResponseBody(chunks)
+        )
+    }
+}
+
+JavaScriptEventLoop.installGlobalExecutor()
+
+let model = AnthropicLanguageModel(
+    apiKey: apiKey,
+    model: "claude-haiku-5-5",
+    transport: FetchTransport()
+)
+```
+
+Cancelling the task that sends a request aborts the `fetch`,
+so `send` throws instead of waiting for the response.
+So does a response that doesn't start within the request's `timeout`.
+Awaiting a `JSPromise` needs JavaScriptKit's event loop,
+so install it once when your program starts.
+To build for WASI,
+use the [Swift SDK for WebAssembly](https://www.swift.org/documentation/articles/wasm-getting-started.html).
+
 ## Differences from Foundation Models
 
 Code that uses an extension doesn't compile with Foundation Models on OS 26.
@@ -674,9 +1224,14 @@ say which API they follow.
   [image inputs](#image-inputs).
   Foundation Models 27-style [prompt attachments](#prompt-attachments) are also
   available for ordered text and image prompt construction.
+- `Tool.makeOutputSegments(from:)`, exposed only through the `Compatibility` SPI:
+  an integration extension for back-deployment provider adapters to lower normal
+  Tool outputs into the compatibility transcript. It is not an Apple Tool API;
+  OS 27 canonical executors use Foundation Models' own Tool execution instead.
 - `ToolExecutionDelegate`, `ToolExecutionDecision`, and `toolExecutionDelegate`:
   [observing and controlling tool calls](#tool-calling).
-- `transcriptErrorHandlingPolicy` and `waitForResponseCompletion()`:
+- `transcriptErrorHandlingPolicy`, which follows the Foundation Models 27 API,
+  and `waitForResponseCompletion()`:
   what a transcript keeps when a request fails or is cancelled.
 - `LanguageModelSession.tools`, `instructions`, and `resolvedRequestContext()`:
   the session's tools, instructions, and the inputs for each request,
@@ -690,14 +1245,31 @@ say which API they follow.
 - `ContextOptions`, `GenerationOptions.ToolCallingMode`, and `GenerationOptions.toolCallingMode`:
   [request options](#foundation-models-27-request-options),
   which follow the Foundation Models 27 API.
+- `LanguageModelSession.DynamicProfile`, profile modifiers, lifecycle callbacks,
+  session properties, and `LanguageModelSession.init(profile:history:)`:
+  [dynamic profiles](#dynamic-profiles), which mirror Foundation Models 27 on
+  earlier deployment targets, but require a model.
+  `resolvedRequestContext(including:options:)` and
+  the explicit compatibility lifecycle hooks are AnyLanguageModel extensions for
+  external model implementations, exposed only through the `Compatibility` SPI.
 - `Transcript.Entry.reasoning` and `Transcript.Reasoning`:
   [reasoning in the transcript](#reasoning-in-the-transcript),
   which follows the Foundation Models 27 API.
+- `GenerationOptions.maximumToolRounds` and `LanguageModelSession.ToolRoundLimitExceeded`:
+  the most rounds of tool calls one response may take,
+  and the error that ends a response past it.
+  `SystemLanguageModel`, `PrivateCloudComputeLanguageModel`, and `FoundationLanguageModel`
+  ignore the limit, so end their tool loops
+  [another way](#foundation-models-27-request-options).
+- `responseStartTimeout` on remote models:
+  how long a [streamed request](#http-transport) waits for its response to start.
 - Public initializers for `Response`, `ResponseStream`, `ResponseStream.Snapshot`,
   `GenerationGuide`, and `LanguageModelFeedback`,
   for language models defined outside AnyLanguageModel.
 - `Codable` conformance for `GeneratedContent`, `GenerationID`, `Usage`,
   and the types nested in `Transcript`.
+- `HTTPTransport`, `HTTPResponseBody`, `HTTPTransportError`, and `makeDefaultTransport()`:
+  [HTTP transports](#http-transport) for remote models.
 - `GeneratedContentError`, `Transcript.ReasoningReplayError`, `SystemLanguageModel.Error`,
   and each provider's error type.
 - `JSONValue`:
@@ -714,6 +1286,14 @@ say which API they follow.
   not as a structured segment.
 - A session created from a transcript restores `instructions`
   only when the first entry is instructions with a single text segment.
+- Writing the `history` session property from dynamic instructions or a Tool's `call`
+  stops the process with a precondition failure.
+  Foundation Models 27 ignores the write.
+- Reading or writing a `@SessionProperty` outside the scopes
+  that [Dynamic Profiles](#dynamic-profiles) lists stops the process.
+  Use `session.properties` there.
+  In Foundation Models 27, the read returns the key's default value,
+  and the write has no effect.
 
 ## Providers
 
@@ -721,6 +1301,10 @@ say which API they follow.
 
 Uses Apple's [system language model](https://developer.apple.com/documentation/FoundationModels)
 (requires macOS 26 / iOS 26 / visionOS 26 or later).
+Builds with Swift 6.4 or later leave `SystemLanguageModel` out on tvOS,
+where the SDK marks it unavailable.
+So where this README describes what the model does on tvOS,
+such as throwing an error, that applies only to builds with Swift 6.3.
 
 ```swift
 let model = SystemLanguageModel.default
@@ -809,7 +1393,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.0.0",
+    from: "1.2.0",
     traits: ["CoreML"]
 )
 ```
@@ -906,7 +1490,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.0.0",
+    from: "1.2.0",
     traits: ["MLX"]
 )
 ```
@@ -930,7 +1514,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.0.0",
+    from: "1.2.0",
     traits: ["Llama"]
 )
 ```
@@ -983,7 +1567,7 @@ let model = OllamaLanguageModel(model: "qwen3.5") // `ollama pull qwen3.5:9b`
 
 // Custom endpoint
 let model = OllamaLanguageModel(
-    endpoint: URL(string: "http://remote-server:11434")!,
+    baseURL: URL(string: "http://remote-server:11434")!,
     model: "gemma4"
 )
 
@@ -1109,7 +1693,6 @@ such as `tool_choice` (including `allowed_tools`) and `extraBody`:
 ```swift
 var options = GenerationOptions(temperature: 0.8)
 options[custom: OpenResponsesLanguageModel.self] = .init(
-    toolChoice: .auto,
     allowedTools: ["getWeather"],
     reasoningEffort: .high,
     extraBody: ["custom_param": .string("value")]
@@ -1147,12 +1730,11 @@ print(response.content)
 ```
 
 Use custom generation options for Anthropic-specific parameters like
-extended thinking, tool choice control, and effort:
+extended thinking, service tier, and effort:
 
 ```swift
 var options = GenerationOptions(maximumResponseTokens: 8192)
 options[custom: AnthropicLanguageModel.self] = .init(
-    toolChoice: .auto,
     thinking: .enabled(budgetTokens: 4096),
     serviceTier: .priority
 )
@@ -1172,8 +1754,9 @@ options[custom: AnthropicLanguageModel.self] = .init(
 Effort levels are `.low`, `.medium`, `.high`, `.extraHigh`, and `.max`;
 [support varies by model](https://platform.claude.com/docs/en/build-with-claude/effort).
 The existing `Thinking(budgetTokens:)` initializer remains available.
-Thinking text and signatures are not currently exposed in session responses or streaming snapshots,
-and signed thinking blocks are not preserved for tool-call follow-ups.
+Thinking blocks appear in responses and streaming snapshots
+as [reasoning entries](#reasoning-in-the-transcript),
+and signed blocks go back unchanged in tool-call follow-ups.
 
 ### Google Gemini
 
@@ -1300,11 +1883,15 @@ swift test --traits CoreML,Llama
 > + .default(enabledTraits: ["MLX"]),
 > ```
 > 
+> The `-skipMacroValidation` flag allows the `MLXHuggingFaceMacros` macro
+> to run without prior approval in Xcode.
+>
 > Pass environment variables with `TEST_RUNNER_` prefix:
 >
 > ```bash
 > export TEST_RUNNER_HF_TOKEN=your_huggingface_token
 > xcodebuild test \
+>   -skipMacroValidation \
 >   -scheme AnyLanguageModel \
 >   -destination 'platform=macOS' \
 >   -only-testing:AnyLanguageModelTests/MLXLanguageModelTests

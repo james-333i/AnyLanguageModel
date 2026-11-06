@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 
-@testable import AnyLanguageModel
+@_spi(Compatibility) @testable import AnyLanguageModel
 
 #if canImport(Darwin) && !canImport(AsyncHTTPClient)
     @Suite("Anthropic reasoning replay", .serialized)
@@ -65,25 +65,57 @@ import Testing
                 result = try await session.streamResponse(to: "Weather").collect()
             } else {
                 ReasoningURLProtocol.enqueue(json: response(tool: true))
+                ReasoningURLProtocol.enqueue(json: response())
                 result = try await session.respond(to: "Weather")
             }
-            #expect(result.content == (streaming ? "Answer" : ""))
-            #expect(result.transcriptEntries.count == (streaming ? 4 : 3))
+            #expect(result.content == "Answer")
+            #expect(result.transcriptEntries.count == 4)
             #expect(Set(result.transcriptEntries.map(\.id)).count == result.transcriptEntries.count)
-            #expect(ReasoningURLProtocol.recordedBodies.count == (streaming ? 2 : 1))
+            try #require(ReasoningURLProtocol.recordedBodies.count == 2)
+            let body = String(decoding: ReasoningURLProtocol.recordedBodies[1], as: UTF8.self)
+            #expect(body.contains("opaque-signature"))
+            #expect(body.contains("tool_result"))
+        }
+
+        enum LimitedToolFlow: CaseIterable {
+            case streaming, profileStreaming, profileResponse
+        }
+
+        /// The round past the limit didn't run, so its reasoning isn't carried with the rounds that did.
+        @Test(arguments: LimitedToolFlow.allCases)
+        func toolRoundLimitOmitsTheReasoningOfTheRoundPastIt(flow: LimitedToolFlow) async throws {
+            ReasoningURLProtocol.reset()
+            let streaming = flow != .profileResponse
             if streaming {
-                let body = String(decoding: ReasoningURLProtocol.recordedBodies[1], as: UTF8.self)
-                #expect(body.contains("opaque-signature"))
-                #expect(body.contains("tool_result"))
+                ReasoningURLProtocol.enqueue(eventStream: events(tool: true))
+                ReasoningURLProtocol.enqueue(eventStream: events(tool: true))
             } else {
-                // Nonstreaming Anthropic keeps its existing one-request tool behavior.
-                let restored = try JSONDecoder().decode(Transcript.self, from: JSONEncoder().encode(session.transcript))
-                ReasoningURLProtocol.enqueue(json: response())
-                _ = try await LanguageModelSession(model: model(), tools: [WeatherTool()], transcript: restored)
-                    .respond(to: "Continue")
-                let body = String(decoding: ReasoningURLProtocol.recordedBodies[1], as: UTF8.self)
-                #expect(body.contains("opaque-signature"))
-                #expect(body.contains("tool_result"))
+                ReasoningURLProtocol.enqueue(json: response(tool: true))
+                ReasoningURLProtocol.enqueue(json: response(tool: true))
+            }
+            var options = GenerationOptions()
+            options.maximumToolRounds = 1
+            let session =
+                flow == .streaming
+                ? LanguageModelSession(model: model(), tools: [WeatherTool()])
+                : LanguageModelSession(profile: LanguageModelSession.Profile { WeatherTool() }.model(model()))
+            do {
+                if streaming {
+                    _ = try await session.streamResponse(to: "Weather", options: options).collect()
+                } else {
+                    _ = try await session.respond(to: "Weather", options: options)
+                }
+                Issue.record("Expected the tool-round limit")
+            } catch let error as LanguageModelSession.ToolRoundLimitExceeded {
+                let kinds = error.transcriptEntries.map { entry in
+                    switch entry {
+                    case .reasoning: "reasoning"
+                    case .toolCalls: "toolCalls"
+                    case .toolOutput: "toolOutput"
+                    default: "other"
+                    }
+                }
+                #expect(kinds == ["reasoning", "toolCalls", "toolOutput"])
             }
         }
 

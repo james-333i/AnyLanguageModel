@@ -9,32 +9,69 @@ import Testing
         enum Provider: CaseIterable, Equatable, Sendable {
             case chat, responses, openResponses, anthropic, gemini, ollama
 
-            func makeSession(tools: [any Tool] = []) -> LanguageModelSession {
+            func makeModel(responseStartTimeout: Duration = .seconds(60)) -> any LanguageModel {
                 let http = UsageURLProtocol.makeSession()
-                let model: any LanguageModel
                 switch self {
                 case .chat, .responses:
-                    model = OpenAILanguageModel(
+                    return OpenAILanguageModel(
                         apiKey: "test",
                         model: "test",
                         apiVariant: self == .chat ? .chatCompletions : .responses,
-                        session: http
+                        responseStartTimeout: responseStartTimeout,
+                        transport: http
                     )
                 case .openResponses:
-                    model = OpenResponsesLanguageModel(
+                    return OpenResponsesLanguageModel(
                         baseURL: URL(string: "https://example.com/v1")!,
                         apiKey: "test",
                         model: "test",
-                        session: http
+                        responseStartTimeout: responseStartTimeout,
+                        transport: http
                     )
                 case .anthropic:
-                    model = AnthropicLanguageModel(apiKey: "test", model: "test", session: http)
+                    return AnthropicLanguageModel(
+                        apiKey: "test",
+                        model: "test",
+                        responseStartTimeout: responseStartTimeout,
+                        transport: http
+                    )
                 case .gemini:
-                    model = GeminiLanguageModel(apiKey: "test", model: "test", session: http)
+                    return GeminiLanguageModel(
+                        apiKey: "test",
+                        model: "test",
+                        responseStartTimeout: responseStartTimeout,
+                        transport: http
+                    )
                 case .ollama:
-                    model = OllamaLanguageModel(model: "test", session: http)
+                    return OllamaLanguageModel(
+                        model: "test",
+                        responseStartTimeout: responseStartTimeout,
+                        transport: http
+                    )
                 }
-                return LanguageModelSession(model: model, tools: tools)
+            }
+
+            /// The provider name in tool errors, such as `ToolRoundLimitExceeded`.
+            var name: String {
+                switch self {
+                case .chat, .responses: "OpenAI"
+                case .openResponses: "Open Responses"
+                case .anthropic: "Anthropic"
+                case .gemini: "Gemini"
+                case .ollama: "Ollama"
+                }
+            }
+
+            func makeSession(
+                tools: [any Tool] = [],
+                transcript: Transcript = .init(),
+                responseStartTimeout: Duration = .seconds(60)
+            ) -> LanguageModelSession {
+                LanguageModelSession(
+                    model: makeModel(responseStartTimeout: responseStartTimeout),
+                    tools: tools,
+                    transcript: transcript
+                )
             }
 
             var counts: [String: Any] {
@@ -244,22 +281,24 @@ import Testing
             }
 
             func stream(text: String = "Hello", includeUsage: Bool = true) throws -> String {
+                try stream(chunks: [text], includeUsage: includeUsage)
+            }
+
+            /// A stream that sends the response text in `chunks`, one event each.
+            func stream(chunks: [String], includeUsage: Bool = true) throws -> String {
+                let text = chunks.joined()
                 var events: [[String: Any]]
                 switch self {
                 case .chat:
-                    events = [
-                        ["id": "test", "choices": [["delta": ["content": text]]]],
-                        ["id": "test", "choices": [["delta": [:], "finish_reason": "stop"]]],
-                    ]
+                    events = chunks.map { ["id": "test", "choices": [["delta": ["content": $0]]]] }
+                    events.append(["id": "test", "choices": [["delta": [:], "finish_reason": "stop"]]])
                     if includeUsage { events.append(["id": "test", "choices": [], "usage": counts]) }
                 case .responses, .openResponses:
-                    events = [
-                        ["type": "response.output_text.delta", "delta": text],
-                        [
-                            "type": "response.completed",
-                            "response": response(text: text, counts: includeUsage ? counts : nil),
-                        ],
-                    ]
+                    events = chunks.map { ["type": "response.output_text.delta", "delta": $0] }
+                    events.append([
+                        "type": "response.completed",
+                        "response": response(text: text, counts: includeUsage ? counts : nil),
+                    ])
                 case .anthropic:
                     var startCounts = counts
                     startCounts["output_tokens"] = 0
@@ -267,9 +306,13 @@ import Testing
                         [
                             "type": "message_start",
                             "message": response(text: "", counts: includeUsage ? startCounts : nil),
-                        ],
-                        ["type": "content_block_delta", "index": 0, "delta": ["type": "text_delta", "text": text]],
+                        ]
                     ]
+                    for chunk in chunks {
+                        events.append([
+                            "type": "content_block_delta", "index": 0, "delta": ["type": "text_delta", "text": chunk],
+                        ])
+                    }
                     for output in [7, 20] {
                         var delta: [String: Any] = ["type": "message_delta", "delta": ["stop_reason": "end_turn"]]
                         if includeUsage { delta["usage"] = ["output_tokens": output] }
@@ -280,14 +323,17 @@ import Testing
                     var early = counts
                     early["candidatesTokenCount"] = 7
                     early["totalTokenCount"] = 122
-                    events = [response(text: text, counts: includeUsage ? early : nil)]
+                    events = chunks.map { response(text: $0, counts: includeUsage ? early : nil) }
                     if includeUsage { events.append(["usageMetadata": counts]) }
                 case .ollama:
-                    var first = response(text: text)
-                    first["done"] = false
+                    events = chunks.map {
+                        var event = response(text: $0)
+                        event["done"] = false
+                        return event
+                    }
                     var last = response(counts: includeUsage ? counts : nil)
                     last["message"] = ["role": "assistant"]
-                    events = [first, last]
+                    events.append(last)
                 }
                 let json = try events.map { try ProviderUsageTests.json($0) }
                 if self == .ollama { return json.joined(separator: "\n") + "\n" }
@@ -315,6 +361,16 @@ import Testing
                 UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: counts)))
                 #expect(try await provider.makeSession().respond(to: "Hi").usage == .zero)
             }
+        }
+
+        /// A streamed request waits as long as the model's `responseStartTimeout` for the response.
+        @Test(arguments: Provider.allCases)
+        func streamingWaitsForTheResponseStartTimeout(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try provider.stream())
+            _ = try await provider.makeSession(responseStartTimeout: .milliseconds(2500)).streamResponse(to: "Hi")
+                .collect()
+            #expect(UsageURLProtocol.recordedTimeoutIntervals == [2.5])
         }
 
         @Test(arguments: Provider.allCases)
@@ -393,8 +449,10 @@ import Testing
             { .provideOutput([.text(.init(content: "Cached weather"))]) }
         }
 
+        /// As in Foundation Models, a streamed response reports its final request's usage,
+        /// and the session counts every request.
         @Test(arguments: Provider.allCases)
-        func streamedToolRoundsAccumulateUsage(_ provider: Provider) async throws {
+        func streamedToolRoundsReportTheFinalRequest(_ provider: Provider) async throws {
             UsageURLProtocol.reset()
             UsageURLProtocol.enqueue(json: try provider.toolStream())
             UsageURLProtocol.enqueue(json: try provider.toolStream(city: "London", callID: "call_2"))
@@ -405,17 +463,17 @@ import Testing
             for try await snapshot in session.streamResponse(to: "Weather?") { snapshots.append(snapshot) }
             let last = try #require(snapshots.last)
             #expect(last.content == "Hello")
-            var expected = provider.expected
-            expected.add(provider.expected)
-            expected.add(provider.expected)
-            #expect(last.usage == expected)
-            #expect(session.usage == expected)
+            var everyRequest = provider.expected
+            everyRequest.add(provider.expected)
+            everyRequest.add(provider.expected)
+            #expect(last.usage == provider.expected)
+            #expect(session.usage == everyRequest)
             #expect(last.transcriptEntries.count == 4)
             #expect(session.transcript.count == 6)
             #expect(tool.cities.withLock { $0 } == ["Paris", "London"])
             #expect(UsageURLProtocol.recordedBodies.count == 3)
             for (previous, next) in zip(snapshots, snapshots.dropFirst()) {
-                #expect(next.usage.totalTokenCount >= previous.usage.totalTokenCount)
+                #expect(next.requests.total.totalTokenCount >= previous.requests.total.totalTokenCount)
                 #expect(next.transcriptEntries.count >= previous.transcriptEntries.count)
             }
         }
@@ -447,7 +505,7 @@ import Testing
             #expect(response.content.answer == "Hello")
         }
 
-        @Test(arguments: [Provider.chat, .responses, .openResponses, .gemini])
+        @Test(arguments: [Provider.chat, .responses, .openResponses, .anthropic, .gemini])
         func toolRoundsKeepEarlierText(_ provider: Provider) async throws {
             UsageURLProtocol.reset()
             UsageURLProtocol.enqueue(json: try Self.json(provider.response(text: "Checking. ", tool: true)))
@@ -482,6 +540,412 @@ import Testing
             #expect(UsageURLProtocol.recordedBodies.count == 2)
         }
 
+        @Test(arguments: [Provider.anthropic, .gemini], [false, true])
+        func localToolImagesSurviveDeletionAndTranscriptRestoration(_ provider: Provider, _ streaming: Bool)
+            async throws
+        {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(
+                json: try streaming ? provider.toolStream() : Self.json(provider.response(text: "", tool: true))
+            )
+            UsageURLProtocol.enqueue(json: try streaming ? provider.stream() : Self.json(provider.response()))
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response()))
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension("png")
+            try testImageData.write(to: url)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let session = provider.makeSession(tools: [LocalImageWeatherTool(url: url)])
+            session.toolExecutionDelegate = DeleteImageAfterToolOutput(url: url)
+
+            if streaming {
+                _ = try await session.streamResponse(to: "Weather?").collect()
+            } else {
+                _ = try await session.respond(to: "Weather?")
+            }
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+            let archived = try JSONEncoder().encode(session.transcript)
+            let restored = provider.makeSession(transcript: try JSONDecoder().decode(Transcript.self, from: archived))
+            _ = try await restored.respond(to: "Review the image")
+
+            #expect(UsageURLProtocol.recordedBodies.count == 3)
+            for body in UsageURLProtocol.recordedBodies.dropFirst() {
+                let request = try JSONDecoder().decode([String: JSONValue].self, from: body)
+                if provider == .gemini {
+                    let contents = try #require(request["contents"]?.arrayValue)
+                    let results = contents.flatMap { $0.objectValue?["parts"]?.arrayValue ?? [] }
+                        .compactMap { $0.objectValue?["functionResponse"]?.objectValue }
+                    let parts = try #require(results.first?["parts"]?.arrayValue)
+                    let inlineData = try #require(parts.first?.objectValue?["inlineData"]?.objectValue)
+                    #expect(inlineData["mime_type"] == .string("image/png"))
+                    #expect(inlineData["data"] == .string(testImageData.base64EncodedString()))
+                    continue
+                }
+                let messages = try #require(request["messages"]?.arrayValue)
+                let results = messages.flatMap { $0.objectValue?["content"]?.arrayValue ?? [] }
+                    .filter { $0.objectValue?["type"] == .string("tool_result") }
+                let content = try #require(results.first?.objectValue?["content"]?.arrayValue)
+                let image = try #require(content.first { $0.objectValue?["type"] == .string("image") })
+                let source = try #require(image.objectValue?["source"]?.objectValue)
+                #expect(source["type"] == .string("base64"))
+                #expect(source["media_type"] == .string("image/png"))
+                #expect(source["data"] == .string(testImageData.base64EncodedString()))
+                #expect(source["url"] == nil)
+            }
+        }
+
+        @Test(arguments: [Provider.anthropic, .gemini], [false, true])
+        func toolOutputImageMIMEsPreserveOnlySupportedWireParts(_ provider: Provider, _ streaming: Bool) async throws {
+            for mimeType in [
+                "image/png", "image/jpeg", "image/gif", "image/webp", "image/tiff", "image/svg+xml", "image/avif",
+                "application/octet-stream",
+            ] {
+                let supported =
+                    ["image/png", "image/jpeg", "image/webp"].contains(mimeType)
+                    || (provider == .anthropic && mimeType == "image/gif")
+                let segments: [Transcript.Segment] = [
+                    .text(.init(content: "before")),
+                    .image(.init(data: testImageData, mimeType: mimeType)),
+                    .text(.init(content: "after")),
+                ]
+                let session = provider.makeSession(tools: [WeatherTool()])
+                session.toolExecutionDelegate = ImageSegmentsDelegate(segments: segments)
+                try await checkImageToolContinuationAndReplay(
+                    provider,
+                    streaming: streaming,
+                    session: session,
+                    expectedTexts: supported ? ["before", "after"] : ["before", "<image>", "after"],
+                    expectedMIME: supported ? mimeType : nil
+                )
+                let output = try #require(
+                    session.transcript.compactMap { entry -> Transcript.ToolOutput? in
+                        if case .toolOutput(let output) = entry { return output }
+                        return nil
+                    }.first
+                )
+                #expect(output.segments == segments)
+            }
+        }
+
+        @Test(arguments: [Provider.anthropic, .gemini], [false, true])
+        func localToolImageFormatsSnapshotBeforePlaceholder(_ provider: Provider, _ streaming: Bool) async throws {
+            for (fileExtension, mimeType) in [("tiff", "image/tiff"), ("svg", "image/svg+xml"), ("gif", "image/gif")] {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString).appendingPathExtension(fileExtension)
+                try testImageData.write(to: url)
+                defer { try? FileManager.default.removeItem(at: url) }
+                let session = provider.makeSession(tools: [LocalImageWeatherTool(url: url)])
+                session.toolExecutionDelegate = DeleteImageAfterToolOutput(url: url, mimeType: mimeType)
+                let supported = provider == .anthropic && fileExtension == "gif"
+                try await checkImageToolContinuationAndReplay(
+                    provider,
+                    streaming: streaming,
+                    session: session,
+                    expectedTexts: supported ? [] : ["<image>"],
+                    expectedMIME: supported ? mimeType : nil
+                )
+                #expect(!FileManager.default.fileExists(atPath: url.path))
+                let output = try #require(
+                    session.transcript.compactMap { entry -> Transcript.ToolOutput? in
+                        if case .toolOutput(let output) = entry { return output }
+                        return nil
+                    }.first
+                )
+                guard case .image(let image)? = output.segments.first else {
+                    Issue.record("Wire placeholder must not replace the canonical image")
+                    continue
+                }
+                #expect(image.source == .data(testImageData, mimeType: mimeType))
+            }
+        }
+
+        private func checkImageToolContinuationAndReplay(
+            _ provider: Provider,
+            streaming: Bool,
+            session: LanguageModelSession,
+            expectedTexts: [String],
+            expectedMIME: String?
+        ) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(
+                json: try streaming ? provider.toolStream() : Self.json(provider.response(text: "", tool: true))
+            )
+            UsageURLProtocol.enqueue(json: try streaming ? provider.stream() : Self.json(provider.response()))
+            if streaming {
+                _ = try await session.streamResponse(to: "Weather?").collect()
+            } else {
+                _ = try await session.respond(to: "Weather?")
+            }
+            let archived = try JSONEncoder().encode(session.transcript)
+            let transcript = try JSONDecoder().decode(Transcript.self, from: archived)
+            #expect(transcript == session.transcript)
+            let restored = provider.makeSession(transcript: transcript)
+            UsageURLProtocol.enqueue(json: try streaming ? provider.stream() : Self.json(provider.response()))
+            if streaming {
+                _ = try await restored.streamResponse(to: "Review the image").collect()
+            } else {
+                _ = try await restored.respond(to: "Review the image")
+            }
+            #expect(UsageURLProtocol.recordedBodies.count == 3)
+            for body in UsageURLProtocol.recordedBodies.dropFirst() {
+                try expectToolImage(in: body, provider: provider, texts: expectedTexts, mimeType: expectedMIME)
+            }
+        }
+
+        private func expectToolImage(in body: Data, provider: Provider, texts: [String], mimeType: String?) throws {
+            let request = try JSONDecoder().decode([String: JSONValue].self, from: body)
+            if provider == .gemini {
+                let contents = try #require(request["contents"]?.arrayValue)
+                let results = contents.flatMap { $0.objectValue?["parts"]?.arrayValue ?? [] }
+                    .compactMap { $0.objectValue?["functionResponse"]?.objectValue }
+                try #require(results.count == 1)
+                let result = try #require(results.first)
+                #expect(
+                    result["response"]?.objectValue?["result"]
+                        == (texts.isEmpty ? nil : .string(texts.joined(separator: "\n")))
+                )
+                let parts = result["parts"]?.arrayValue ?? []
+                #expect(parts.count == (mimeType == nil ? 0 : 1))
+                if let mimeType {
+                    let image = try #require(parts.first?.objectValue?["inlineData"]?.objectValue)
+                    #expect(image["mime_type"] == .string(mimeType))
+                    #expect(image["data"] == .string(testImageData.base64EncodedString()))
+                }
+            } else {
+                let messages = try #require(request["messages"]?.arrayValue)
+                let results = messages.flatMap { $0.objectValue?["content"]?.arrayValue ?? [] }
+                    .filter { $0.objectValue?["type"] == .string("tool_result") }
+                try #require(results.count == 1)
+                let content = try #require(results.first?.objectValue?["content"]?.arrayValue)
+                #expect(content.compactMap { $0.objectValue?["text"]?.stringValue } == texts)
+                let images = content.filter { $0.objectValue?["type"] == .string("image") }
+                #expect(images.count == (mimeType == nil ? 0 : 1))
+                if let mimeType {
+                    let source = try #require(images.first?.objectValue?["source"]?.objectValue)
+                    #expect(source["media_type"] == .string(mimeType))
+                    #expect(source["data"] == .string(testImageData.base64EncodedString()))
+                    #expect(source["type"] == .string("base64"))
+                    #expect(
+                        content.map { $0.objectValue?["type"]?.stringValue }
+                            == (texts.isEmpty ? ["image"] : ["text", "image", "text"])
+                    )
+                } else {
+                    #expect(content.allSatisfy { $0.objectValue?["type"] == .string("text") })
+                }
+            }
+        }
+
+        private struct ImageSegmentsDelegate: ToolExecutionDelegate {
+            let segments: [Transcript.Segment]
+
+            func toolCallDecision(for toolCall: Transcript.ToolCall, in session: LanguageModelSession) async
+                -> ToolExecutionDecision
+            { .provideOutput(segments) }
+        }
+
+        /// Every string value in a request body, at any depth,
+        /// including inside strings that hold JSON, as Open Responses tool outputs do.
+        private func stringValues(in body: Data) throws -> [String] {
+            func collect(_ value: JSONValue) -> [String] {
+                if let string = value.stringValue {
+                    guard string.hasPrefix("{") || string.hasPrefix("["),
+                        let nested = try? JSONDecoder().decode(JSONValue.self, from: Data(string.utf8))
+                    else { return [string] }
+                    return [string] + collect(nested)
+                }
+                if let array = value.arrayValue { return array.flatMap(collect) }
+                if let object = value.objectValue { return object.values.flatMap(collect) }
+                return []
+            }
+            return collect(try JSONDecoder().decode(JSONValue.self, from: body))
+        }
+
+        /// These providers take only text in a tool output,
+        /// so an image becomes a placeholder at its position.
+        @Test(arguments: [Provider.chat, .responses, .openResponses], [false, true])
+        func textOnlyToolOutputsUseImagePlaceholder(_ provider: Provider, _ streaming: Bool) async throws {
+            let image = Transcript.Segment.image(.init(data: testImageData, mimeType: "image/png"))
+            for (segments, expected) in [
+                ([.text(.init(content: "before")), image, .text(.init(content: "after"))], "before\n<image>\nafter"),
+                ([image], "<image>"),
+            ] as [([Transcript.Segment], String)] {
+                UsageURLProtocol.reset()
+                UsageURLProtocol.enqueue(
+                    json: try streaming ? provider.toolStream() : Self.json(provider.response(text: "", tool: true))
+                )
+                UsageURLProtocol.enqueue(json: try streaming ? provider.stream() : Self.json(provider.response()))
+                let session = provider.makeSession(tools: [WeatherTool()])
+                session.toolExecutionDelegate = ImageSegmentsDelegate(segments: segments)
+                if streaming {
+                    _ = try await session.streamResponse(to: "Weather?").collect()
+                } else {
+                    _ = try await session.respond(to: "Weather?")
+                }
+                try #require(UsageURLProtocol.recordedBodies.count == 2)
+                let followUp = try stringValues(in: try #require(UsageURLProtocol.recordedBodies.last))
+                #expect(followUp.contains(expected))
+            }
+        }
+
+        private struct MultilineWeatherTool: Tool {
+            static let output = "Sunny\nHigh of \"21\""
+            let name = "getWeather"
+            let description = "Get the weather"
+
+            func call(arguments: WeatherTool.Arguments) async throws -> String {
+                Self.output
+            }
+        }
+
+        /// A `String` output reaches each provider as plain text, not as a JSON string.
+        @Test(arguments: Provider.allCases)
+        func stringToolOutputIsPlainText(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try provider.toolStream())
+            UsageURLProtocol.enqueue(json: try provider.stream())
+            let session = provider.makeSession(tools: [MultilineWeatherTool()])
+            _ = try await session.streamResponse(to: "Weather?").collect()
+            let output = try #require(
+                session.transcript.compactMap { entry -> Transcript.ToolOutput? in
+                    if case .toolOutput(let output) = entry { return output }
+                    return nil
+                }.first
+            )
+            guard case .text(let text) = try #require(output.segments.first) else {
+                Issue.record("A String output must be a text segment")
+                return
+            }
+            #expect(output.segments.count == 1)
+            #expect(text.content == MultilineWeatherTool.output)
+            try #require(UsageURLProtocol.recordedBodies.count == 2)
+            let followUp = try stringValues(in: try #require(UsageURLProtocol.recordedBodies.last))
+            #expect(followUp.contains { $0.contains(MultilineWeatherTool.output) })
+            let quoted = String(decoding: try JSONEncoder().encode(MultilineWeatherTool.output), as: UTF8.self)
+            #expect(!followUp.contains(quoted))
+        }
+
+        @Test(arguments: [Provider.anthropic, .gemini])
+        func legacyUnsupportedToolImageURLsUsePlaceholder(_ provider: Provider) async throws {
+            for fileExtension in ["tiff", "svg"] {
+                UsageURLProtocol.reset()
+                UsageURLProtocol.enqueue(json: try Self.json(provider.response()))
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString).appendingPathExtension(fileExtension)
+                let transcript = Transcript(entries: [
+                    .toolCalls(
+                        .init([.init(id: "call_1", toolName: "getWeather", arguments: GeneratedContent("Paris"))])
+                    ),
+                    .toolOutput(
+                        .init(id: "call_1", toolName: "getWeather", segments: [.image(.init(source: .url(url)))])
+                    ),
+                ])
+                let archived = try JSONEncoder().encode(transcript)
+                let decoded = try JSONDecoder().decode(Transcript.self, from: archived)
+                #expect(decoded == transcript)
+                _ = try await provider.makeSession(transcript: decoded).respond(to: "Review the image")
+                try #require(UsageURLProtocol.recordedBodies.count == 1)
+                try expectToolImage(
+                    in: try #require(UsageURLProtocol.recordedBodies.first),
+                    provider: provider,
+                    texts: ["<image>"],
+                    mimeType: nil
+                )
+            }
+        }
+
+        @Test(arguments: [Provider.anthropic, .gemini], [false, true])
+        func missingToolImageFilesStillFail(_ provider: Provider, _ streaming: Bool) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(
+                json: try streaming ? provider.toolStream() : Self.json(provider.response(text: "", tool: true))
+            )
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
+            let session = provider.makeSession(tools: [LocalImageWeatherTool(url: url)])
+            do {
+                if streaming {
+                    _ = try await session.streamResponse(to: "Weather?").collect()
+                } else {
+                    _ = try await session.respond(to: "Weather?")
+                }
+                Issue.record("A read failure must not become an image placeholder")
+            } catch let error as LanguageModelSession.ToolCallError {
+                #expect((error.underlyingError as NSError).domain == NSCocoaErrorDomain)
+                #expect((error.underlyingError as NSError).code == NSFileReadNoSuchFileError)
+            }
+            #expect(UsageURLProtocol.recordedBodies.count == 1)
+        }
+
+        @Test(arguments: [Provider.anthropic, .gemini])
+        func legacySupportedToolImageReadFailureIsNotAPlaceholder(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
+            let transcript = Transcript(entries: [
+                .toolCalls(.init([.init(id: "call_1", toolName: "getWeather", arguments: GeneratedContent("Paris"))])),
+                .toolOutput(.init(id: "call_1", toolName: "getWeather", segments: [.image(.init(source: .url(url)))])),
+            ])
+            do {
+                _ = try await provider.makeSession(transcript: transcript).respond(to: "Review the image")
+                Issue.record("A supported image read failure must remain explicit")
+            } catch {
+                #expect((error as NSError).domain == NSCocoaErrorDomain)
+                #expect((error as NSError).code == NSFileReadNoSuchFileError)
+            }
+            #expect(UsageURLProtocol.recordedBodies.isEmpty)
+        }
+
+        @Test(arguments: [Provider.anthropic, .gemini])
+        func unsupportedUserImageMIMEsRemainImages(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response()))
+            let transcript = Transcript(entries: [
+                .prompt(.init(segments: [.image(.init(data: testImageData, mimeType: "image/tiff"))]))
+            ])
+            _ = try await provider.makeSession(transcript: transcript).respond(to: "Review the image")
+            let body = try #require(UsageURLProtocol.recordedBodies.first)
+            let request = try JSONDecoder().decode([String: JSONValue].self, from: body)
+            if provider == .gemini {
+                let images =
+                    request["contents"]?.arrayValue?.flatMap { $0.objectValue?["parts"]?.arrayValue ?? [] }
+                    .compactMap { $0.objectValue?["inlineData"]?.objectValue } ?? []
+                #expect(images.first?["mime_type"] == .string("image/tiff"))
+            } else {
+                let images =
+                    request["messages"]?.arrayValue?.flatMap { $0.objectValue?["content"]?.arrayValue ?? [] }
+                    .filter { $0.objectValue?["type"] == .string("image") } ?? []
+                #expect(images.first?.objectValue?["source"]?.objectValue?["media_type"] == .string("image/tiff"))
+            }
+        }
+
+        private struct DeleteImageAfterToolOutput: ToolExecutionDelegate {
+            let url: URL
+            var mimeType = "image/png"
+
+            func didExecuteToolCall(
+                _ toolCall: Transcript.ToolCall,
+                output: Transcript.ToolOutput,
+                in session: LanguageModelSession
+            ) async {
+                guard case .image(let image)? = output.segments.first else {
+                    Issue.record("Missing image in Tool output")
+                    return
+                }
+                #expect(image.source == .data(testImageData, mimeType: mimeType))
+                do { try FileManager.default.removeItem(at: url) } catch { Issue.record(error) }
+            }
+        }
+
+        private struct LocalImageWeatherTool: Tool {
+            let name = "getWeather"
+            let description = "Get weather as an image"
+            let url: URL
+
+            func call(arguments: WeatherTool.Arguments) async throws -> Prompt {
+                Prompt { Attachment(imageURL: url) }
+            }
+        }
+
         @Test(arguments: Provider.allCases)
         func stoppedStreamedTools(_ provider: Provider) async throws {
             UsageURLProtocol.reset()
@@ -498,32 +962,102 @@ import Testing
             #expect(!session.isResponding)
         }
 
-        @Test(arguments: Provider.allCases)
-        func stoppedStreamedToolsWithoutEmptyObjectContent(_ provider: Provider) async throws {
+        /// A stopped array response ends with an empty array,
+        /// in a stream and from `respond` alike.
+        @Test(arguments: Provider.allCases, [false, true])
+        func stoppedArrayResponseIsEmpty(_ provider: Provider, _ streaming: Bool) async throws {
             UsageURLProtocol.reset()
-            UsageURLProtocol.enqueue(json: try provider.toolStream())
+            UsageURLProtocol.enqueue(
+                json: streaming
+                    ? try provider.toolStream()
+                    : try Self.json(provider.response(text: "", counts: provider.counts, tool: true))
+            )
             let tool = RecordingWeatherTool()
             let session = provider.makeSession(tools: [tool])
             session.toolExecutionDelegate = StopDelegate()
-            var snapshots: [LanguageModelSession.ResponseStream<Int>.Snapshot] = []
-            for try await snapshot in session.streamResponse(to: "Weather?", generating: Int.self) {
-                snapshots.append(snapshot)
-            }
-            let last = try #require(snapshots.last)
-            let content: Int = last.content
-            #expect(content == 0)
-            #expect(last.transcriptEntries.count == 1)
-            #expect(last.usage == provider.expected)
-            #expect(session.transcript.count == 3)
-
-            UsageURLProtocol.enqueue(json: try provider.toolStream())
-            let arraySession = provider.makeSession(tools: [tool])
-            arraySession.toolExecutionDelegate = StopDelegate()
-            let response = try await arraySession.streamResponse(to: "Weather?", generating: [String].self).collect()
+            let response =
+                try await streaming
+                ? session.streamResponse(to: "Weather?", generating: [String].self).collect()
+                : session.respond(to: "Weather?", generating: [String].self)
             #expect(response.content.isEmpty)
+            #expect(response.rawContent.kind == .array([]))
             #expect(response.transcriptEntries.count == 1)
+            #expect(response.usage == provider.expected)
+            #expect(session.transcript.count == 3)
             #expect(tool.cities.withLock { $0.isEmpty })
-            #expect(UsageURLProtocol.recordedBodies.count == 2)
+            #expect(UsageURLProtocol.recordedBodies.count == 1)
+        }
+
+        /// A stopped number or Boolean response throws,
+        /// because zero or `false` would look like the model's answer.
+        @Test(arguments: Provider.allCases, [false, true])
+        func stoppedScalarResponseThrows(_ provider: Provider, _ streaming: Bool) async throws {
+            func expectStopped<Content: Generable>(_ type: Content.Type) async throws {
+                UsageURLProtocol.reset()
+                UsageURLProtocol.enqueue(
+                    json: streaming
+                        ? try provider.toolStream()
+                        : try Self.json(provider.response(text: "", counts: provider.counts, tool: true))
+                )
+                let session = provider.makeSession(tools: [RecordingWeatherTool()])
+                session.toolExecutionDelegate = StopDelegate()
+                let error = await #expect(throws: LanguageModelSession.ToolExecutionStopped.self) {
+                    if streaming {
+                        _ = try await session.streamResponse(to: "Weather?", generating: type).collect()
+                    } else {
+                        _ = try await session.respond(to: "Weather?", generating: type)
+                    }
+                }
+                #expect(error?.provider == provider.name)
+                #expect(error?.transcriptEntries.count == 1)
+                #expect(session.transcript.count == 1)
+                #expect(session.usage == provider.expected)
+            }
+            try await expectStopped(Int.self)
+            try await expectStopped(Bool.self)
+        }
+
+        /// A response that stops in a later round and throws counts every round's request once,
+        /// whether or not snapshots already reported some of them.
+        @Test(arguments: Provider.allCases, [false, true])
+        func stoppedResponseAfterCompletedRoundCountsEveryRequest(
+            _ provider: Provider,
+            _ streaming: Bool
+        ) async throws {
+            func expectStopped<Content: Generable>(_ type: Content.Type) async throws {
+                UsageURLProtocol.reset()
+                for _ in 0 ..< 2 {
+                    UsageURLProtocol.enqueue(
+                        json: streaming
+                            ? try provider.toolStream()
+                            : try Self.json(provider.response(text: "", counts: provider.counts, tool: true))
+                    )
+                }
+                let tool = RecordingWeatherTool()
+                let session = provider.makeSession(tools: [tool])
+                session.toolExecutionDelegate = StopSecondRoundDelegate()
+                let error = await #expect(throws: LanguageModelSession.ToolExecutionStopped.self) {
+                    if streaming {
+                        _ = try await session.streamResponse(to: "Weather?", generating: type).collect()
+                    } else {
+                        _ = try await session.respond(to: "Weather?", generating: type)
+                    }
+                }
+                #expect(error?.transcriptEntries.count == 3)
+                #expect(tool.cities.withLock { $0 } == ["Paris"])
+                #expect(UsageURLProtocol.recordedBodies.count == 2)
+                #expect(session.transcript.count == 1)
+                #expect(session.usage == Self.usage(of: provider, requests: 2))
+                #expect(!session.isResponding)
+            }
+            try await expectStopped(Int.self)
+            try await expectStopped(Bool.self)
+            try await expectStopped(Forecast.self)
+        }
+
+        @Test(arguments: Provider.allCases, [false, true])
+        func stoppedResponseAfterModelHandoff(_ provider: Provider, _ streaming: Bool) async throws {
+            try await providerModelHandoffStopKeepsEveryRound(provider, streaming)
         }
 
         @Test(arguments: Provider.allCases)
@@ -532,17 +1066,22 @@ import Testing
             UsageURLProtocol.enqueue(json: try provider.toolStream())
             let session = provider.makeSession(tools: [RecordingWeatherTool()])
             session.toolExecutionDelegate = StopDelegate()
-            var snapshotCount = 0
+            var skies: [Sky?] = []
             var thrownError: (any Error)?
             do {
-                for try await _ in session.streamResponse(to: "Weather?", generating: Forecast.self) {
-                    snapshotCount += 1
+                for try await snapshot in session.streamResponse(to: "Weather?", generating: Forecast.self) {
+                    skies.append(snapshot.content.sky)
                 }
             } catch {
                 thrownError = error
             }
-            #expect(snapshotCount == 0)
-            #expect(thrownError as? GeneratedContentError == .typeMismatch)
+            // The round's usage arrives in snapshots without content before the stream throws.
+            #expect(!skies.isEmpty)
+            #expect(skies.allSatisfy { $0 == nil })
+            let stopped = try #require(thrownError as? LanguageModelSession.ToolExecutionStopped)
+            #expect(stopped.provider == provider.name)
+            #expect(stopped.transcriptEntries.count == 1)
+            #expect(session.usage == provider.expected)
         }
 
         @Test func openResponsesToolHistoryUsesTopLevelFunctionCallItems() async throws {
@@ -604,6 +1143,7 @@ import Testing
                 _ = try await session.streamResponse(to: "Weather?").collect()
                 Issue.record("Expected the tool error")
             } catch let error as LanguageModelSession.ToolCallError {
+                #expect(error.tool is RecordingWeatherTool)
                 #expect(error.underlyingError is ToolFailure)
             }
             #expect(tool.cities.withLock { $0 } == ["Paris"])
@@ -756,6 +1296,46 @@ import Testing
             #expect(collected.usage == provider.expected)
         }
 
+        @Generable
+        struct Article {
+            var title: String
+            var body: String
+        }
+
+        /// A structured stream sends a snapshot for each chunk,
+        /// before every required property has arrived.
+        @Test(arguments: Provider.allCases)
+        func structuredStreamsSendPartialSnapshots(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            let chunks = ["{\"title\":\"Hel", "lo\",", "\"body\":\"Wo", "rld\"}"]
+            UsageURLProtocol.enqueue(json: try provider.stream(chunks: chunks))
+            var progression: [String] = []
+            var lastUsage: LanguageModelSession.Usage?
+            for try await snapshot in provider.makeSession().streamResponse(to: "Hi", generating: Article.self) {
+                let content: Article.PartiallyGenerated = snapshot.content
+                lastUsage = snapshot.usage
+                guard content.title != nil || content.body != nil else { continue }
+                let step = "\(content.title ?? "-")/\(content.body ?? "-")"
+                if progression.last != step { progression.append(step) }
+            }
+            #expect(progression == ["Hel/-", "Hello/-", "Hello/Wo", "Hello/World"])
+            #expect(lastUsage == provider.expected)
+        }
+
+        /// A usage update that arrives before any structured content still sends a snapshot.
+        @Test(arguments: Provider.allCases)
+        func structuredStreamsSendUsageOnlySnapshots(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try provider.stream(text: ""))
+            var usages: [LanguageModelSession.Usage] = []
+            do {
+                for try await snapshot in provider.makeSession().streamResponse(to: "Hi", generating: Article.self) {
+                    usages.append(snapshot.usage)
+                }
+            } catch {}
+            #expect(usages.last == provider.expected)
+        }
+
         @Test(arguments: [Provider.chat, .responses, .openResponses, .gemini])
         func rawGeneratedContentPreservesUnquotedText(_ provider: Provider) async throws {
             UsageURLProtocol.reset()
@@ -800,7 +1380,7 @@ import Testing
         }
 
         /// Returns what `body` throws when it goes past its tool-round limit, if it does.
-        private static func toolRoundLimitExceeded(
+        static func toolRoundLimitExceeded(
             _ body: () async throws -> Void
         ) async -> LanguageModelSession.ToolRoundLimitExceeded? {
             do {
@@ -837,7 +1417,7 @@ import Testing
             #expect(!session.isResponding)
         }
 
-        @Test(arguments: [Provider.chat, .responses, .openResponses, .gemini])
+        @Test(arguments: [Provider.chat, .responses, .openResponses, .anthropic, .gemini])
         func toolRoundsStopAtLimit(_ provider: Provider) async throws {
             UsageURLProtocol.reset()
             var options = GenerationOptions()
@@ -901,7 +1481,7 @@ import Testing
             #expect(UsageURLProtocol.recordedBodies.count == 3)
         }
 
-        @Test(arguments: [Provider.chat, .responses, .openResponses, .gemini])
+        @Test(arguments: [Provider.chat, .responses, .openResponses, .anthropic, .gemini])
         func repeatedToolRoundRuns(_ provider: Provider) async throws {
             UsageURLProtocol.reset()
             UsageURLProtocol.enqueue(json: try Self.json(provider.response(text: "", tool: true)))
@@ -925,8 +1505,10 @@ import Testing
             #expect(response.content == "Hello")
         }
 
-        @Test(arguments: [Provider.chat, .responses, .openResponses, .gemini])
-        func toolRoundsAccumulateUsage(_ provider: Provider) async throws {
+        /// As in Foundation Models, a response reports its final request's usage,
+        /// and the session counts every request.
+        @Test(arguments: [Provider.chat, .responses, .openResponses, .anthropic, .gemini])
+        func toolRoundsReportTheFinalRequest(_ provider: Provider) async throws {
             UsageURLProtocol.reset()
             UsageURLProtocol.enqueue(
                 json: try Self.json(provider.response(text: "", counts: provider.counts, tool: true))
@@ -934,20 +1516,48 @@ import Testing
             UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: provider.counts)))
             let session = provider.makeSession(tools: [WeatherTool()])
             let response = try await session.respond(to: "Weather?")
-            #expect(session.usage == response.usage)
+            var everyRequest = provider.expected
+            everyRequest.add(provider.expected)
             #expect(response.content == "Hello")
-            #expect(response.usage.input.totalTokenCount == (provider == .gemini ? 220 : 200))
-            #expect(response.usage.output.totalTokenCount == (provider == .gemini ? 50 : 40))
-            #expect(response.usage.output.reasoningTokenCount == 10)
-            #expect(response.usage.input.cachedTokenCount == 50)
+            #expect(response.usage == provider.expected)
+            #expect(session.usage == everyRequest)
             #expect(response.transcriptEntries.count == 2)
             #expect(UsageURLProtocol.recordedBodies.count == 2)
+        }
+
+        /// The final request's usage is its own, even when it reports none and an earlier one did.
+        @Test(arguments: [Provider.chat, .responses, .openResponses, .anthropic, .gemini])
+        func finalRequestWithoutUsageReportsNone(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(
+                json: try Self.json(provider.response(text: "", counts: provider.counts, tool: true))
+            )
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response()))
+            let session = provider.makeSession(tools: [WeatherTool()])
+            let response = try await session.respond(to: "Weather?")
+            #expect(response.usage == .zero)
+            #expect(session.usage == provider.expected)
         }
 
         private struct StopDelegate: ToolExecutionDelegate {
             func toolCallDecision(for toolCall: Transcript.ToolCall, in session: LanguageModelSession) async
                 -> ToolExecutionDecision
             { .stop }
+        }
+
+        /// Runs the first tool call and stops the next one.
+        struct StopSecondRoundDelegate: ToolExecutionDelegate {
+            let calls = Locked(0)
+
+            func toolCallDecision(for toolCall: Transcript.ToolCall, in session: LanguageModelSession) async
+                -> ToolExecutionDecision
+            {
+                let call = calls.withLock { calls in
+                    calls += 1
+                    return calls
+                }
+                return call == 1 ? .execute : .stop
+            }
         }
 
         @Test(arguments: Provider.allCases)
@@ -961,11 +1571,131 @@ import Testing
             #expect(response.usage == provider.expected)
             #expect(UsageURLProtocol.recordedBodies.count == 1)
         }
+
+        /// A stopped response whose type has required properties can't be empty,
+        /// so it throws with the tool calls that the delegate stopped.
+        @Test(arguments: Provider.allCases, [false, true])
+        func stoppedStructuredResponseThrows(_ provider: Provider, _ streaming: Bool) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(
+                json: streaming
+                    ? try provider.toolStream()
+                    : try Self.json(provider.response(text: "", counts: provider.counts, tool: true))
+            )
+            let tool = RecordingWeatherTool()
+            let session = provider.makeSession(tools: [tool])
+            session.toolExecutionDelegate = StopDelegate()
+            let error = await #expect(throws: LanguageModelSession.ToolExecutionStopped.self) {
+                if streaming {
+                    _ = try await session.streamResponse(to: "Weather?", generating: WeatherReport.self).collect()
+                } else {
+                    _ = try await session.respond(to: "Weather?", generating: WeatherReport.self)
+                }
+            }
+            #expect(error?.provider == provider.name)
+            let entries = error?.transcriptEntries ?? []
+            let calls = entries.flatMap { entry -> [Transcript.ToolCall] in
+                if case .toolCalls(let calls) = entry { Array(calls) } else { [] }
+            }
+            #expect(calls.map(\.toolName) == ["getWeather"])
+            #expect(!entries.contains { if case .toolOutput = $0 { true } else { false } })
+            #expect(tool.cities.withLock { $0.isEmpty })
+            #expect(UsageURLProtocol.recordedBodies.count == 1)
+            // The session keeps only the prompt.
+            #expect(session.transcript.count == 1)
+            #expect(session.usage == provider.expected)
+            #expect(!session.isResponding)
+        }
     }
+    extension ProviderUsageTests {
+        // MARK: Responses that throw
+
+        /// The usage of every request the provider received, `provider.expected` each.
+        private static func usage(of provider: Provider, requests: Int) -> LanguageModelSession.Usage {
+            var usage = LanguageModelSession.Usage.zero
+            for _ in 0 ..< requests { usage.add(provider.expected) }
+            return usage
+        }
+
+        /// As in Foundation Models, a request is counted as it completes, so a response whose tool
+        /// fails keeps what its request used.
+        @Test(arguments: Provider.allCases)
+        func aFailedToolKeepsItsRequestsUsage(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: provider.counts, tool: true)))
+            var tool = RecordingWeatherTool()
+            tool.fails = true
+            let session = provider.makeSession(tools: [tool])
+            let error = await #expect(throws: LanguageModelSession.ToolCallError.self) {
+                try await session.respond(to: "Weather?")
+            }
+            #expect(error?.tool is RecordingWeatherTool)
+            #expect(UsageURLProtocol.recordedBodies.count == 1)
+            #expect(session.usage == provider.expected)
+            #expect(!session.isResponding)
+        }
+
+        /// A response past its tool-round limit keeps what each of its requests used.
+        @Test(arguments: Provider.allCases)
+        func aResponsePastItsToolRoundLimitKeepsItsRequestsUsage(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: provider.counts, tool: true)))
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: provider.counts, tool: true)))
+            let session = provider.makeSession(tools: [RecordingWeatherTool()])
+            var options = GenerationOptions()
+            options.maximumToolRounds = 1
+            _ = try? await session.respond(to: "Weather?", options: options)
+            let requests = UsageURLProtocol.recordedBodies.count
+            #expect(requests >= 1)
+            #expect(session.usage == Self.usage(of: provider, requests: requests))
+        }
+
+        /// An answer that isn't the content asked for keeps what its request used.
+        @Test(arguments: Provider.allCases)
+        func anAnswerThatDoesntDecodeKeepsItsRequestsUsage(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response(text: "not json", counts: provider.counts)))
+            let session = provider.makeSession()
+            await #expect(throws: (any Error).self) {
+                try await session.respond(to: "Hi", generating: SimpleString.self)
+            }
+            #expect(session.usage == provider.expected)
+        }
+
+        /// The response after one that threw counts its own requests, and reports only its own.
+        @Test(arguments: Provider.allCases)
+        func theResponseAfterAFailureCountsOnlyItsOwn(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: provider.counts, tool: true)))
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: provider.counts)))
+            var tool = RecordingWeatherTool()
+            tool.fails = true
+            let session = provider.makeSession(tools: [tool])
+            _ = try? await session.respond(to: "Weather?")
+            let response = try await session.respond(to: "Hi")
+            #expect(response.usage == provider.expected)
+            #expect(session.usage == Self.usage(of: provider, requests: 2))
+        }
+
+        /// A response that completes is counted once: what its requests reported as they completed,
+        /// and nothing more from the response.
+        @Test(arguments: Provider.allCases)
+        func aCompletedToolRoundIsCountedOnce(_ provider: Provider) async throws {
+            UsageURLProtocol.reset()
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: provider.counts, tool: true)))
+            UsageURLProtocol.enqueue(json: try Self.json(provider.response(counts: provider.counts)))
+            let session = provider.makeSession(tools: [RecordingWeatherTool()])
+            let response = try await session.respond(to: "Weather?")
+            let requests = UsageURLProtocol.recordedBodies.count
+            #expect(response.usage == provider.expected)
+            #expect(session.usage == Self.usage(of: provider, requests: requests))
+        }
+    }
+
     /// A `URLProtocol` that answers requests from a queue of canned responses
     /// and records every request body it sees,
     /// so request/response round trips can be asserted offline.
-    private final class UsageURLProtocol: URLProtocol {
+    final class UsageURLProtocol: URLProtocol {
         struct Exchange: Sendable {
             var statusCode: Int = 200
             var body: Data
@@ -974,6 +1704,7 @@ import Testing
         private struct State: Sendable {
             var pending: [Exchange] = []
             var recordedBodies: [Data] = []
+            var recordedTimeoutIntervals: [TimeInterval] = []
         }
 
         private static let state = Locked(State())
@@ -995,6 +1726,12 @@ import Testing
             state.withLock { $0.recordedBodies }
         }
 
+        /// The timeout intervals of the requests seen so far,
+        /// in order.
+        static var recordedTimeoutIntervals: [TimeInterval] {
+            state.withLock { $0.recordedTimeoutIntervals }
+        }
+
         /// A session that routes every request to this protocol.
         static func makeSession() -> URLSession {
             let configuration = URLSessionConfiguration.ephemeral
@@ -1013,6 +1750,7 @@ import Testing
 
             let exchange = Self.state.withLock { state -> Exchange? in
                 state.recordedBodies.append(body)
+                state.recordedTimeoutIntervals.append(request.timeoutInterval)
                 return state.pending.isEmpty ? nil : state.pending.removeFirst()
             }
 

@@ -1,5 +1,9 @@
 import EventSource
 import Foundation
+import HTTPTypes
+#if !os(WASI)
+    import HTTPTypesFoundation
+#endif
 import JSONSchema
 import OrderedCollections
 
@@ -27,7 +31,7 @@ import OrderedCollections
 ///     betas: ["beta1", "beta2"]
 /// )
 /// ```
-public struct AnthropicLanguageModel: LanguageModel {
+public struct AnthropicLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// Custom generation options specific to Anthropic's Claude API.
     ///
     /// Reached through `GenerationOptions[custom: AnthropicLanguageModel.self]`,
@@ -81,7 +85,13 @@ public struct AnthropicLanguageModel: LanguageModel {
 
         /// How the model should use the provided tools.
         ///
-        /// Use this to control whether the model can use tools and which tools it prefers.
+        /// Use ``ToolChoice/tool(name:)`` to make the model call a specific tool.
+        /// To let the model choose whether to call tools,
+        /// to require a tool call, or to prevent tool calls,
+        /// set ``GenerationOptions/toolCallingMode`` instead;
+        /// the cases of ``ToolChoice`` for those modes are deprecated.
+        ///
+        /// When set, it takes precedence over ``GenerationOptions/toolCallingMode``.
         public var toolChoice: ToolChoice?
 
         /// Configuration for extended thinking.
@@ -133,17 +143,25 @@ public struct AnthropicLanguageModel: LanguageModel {
         }
 
         /// Controls how the model uses tools.
+        ///
+        /// Use ``tool(name:)`` to make the model call a specific tool.
+        /// The other cases are deprecated
+        /// in favor of ``GenerationOptions/toolCallingMode``,
+        /// which works with every model that supports tool calling.
         public enum ToolChoice: Hashable, Codable, Sendable {
             /// The model automatically decides whether to use tools.
+            @available(*, deprecated, message: "Set `GenerationOptions.toolCallingMode` to `.allowed` instead.")
             case auto
 
             /// The model must use one of the provided tools.
+            @available(*, deprecated, message: "Set `GenerationOptions.toolCallingMode` to `.required` instead.")
             case any
 
             /// The model must use the specified tool.
             case tool(name: String)
 
             /// The model will not be allowed to use tools.
+            @available(*, deprecated, message: "Set `GenerationOptions.toolCallingMode` to `.disallowed` instead.")
             case disabled
 
             enum CodingKeys: String, CodingKey {
@@ -156,18 +174,11 @@ public struct AnthropicLanguageModel: LanguageModel {
                 let container = try decoder.container(keyedBy: CodingKeys.self)
                 let type = try container.decode(String.self, forKey: .type)
 
-                switch type {
-                case "auto":
-                    self = .auto
-                case "any":
-                    self = .any
-                case "tool":
+                if type == "tool" {
                     let name = try container.decode(String.self, forKey: .name)
                     self = .tool(name: name)
-                case "none":
-                    self = .disabled
-                default:
-                    self = .auto
+                } else {
+                    self = Self.decodedDeprecatedCase(type: type)
                 }
             }
 
@@ -369,7 +380,12 @@ public struct AnthropicLanguageModel: LanguageModel {
     /// The model identifier to use for generation.
     public let model: String
 
-    private let httpSession: HTTPSession
+    /// How long to wait for a streamed response to start. With URLSession, it's how long to
+    /// wait for each part of the response, so it applies while the response streams too.
+    public let responseStartTimeout: Duration?
+
+    private let transport: any HTTPTransport
+    let profileRequestIdentity = UUID()
 
     /// Creates an Anthropic language model.
     ///
@@ -379,14 +395,19 @@ public struct AnthropicLanguageModel: LanguageModel {
     ///   - apiVersion: The API version to use for requests. Defaults to `2023-06-01`.
     ///   - betas: Optional beta version(s) of the API to use.
     ///   - model: The model identifier (for example, "claude-3-5-sonnet-20241022").
-    ///   - session: The HTTP session or client used for network requests.
+    ///   - responseStartTimeout: How long to wait for a streamed response to start, or `nil`, the
+    ///     default, for the transport to decide: a URL session waits as its configuration says, and
+    ///     AsyncHTTPClient up to 180 seconds. On Linux, a URL session waits whole seconds, so it
+    ///     rounds up to the next one.
+    ///   - transport: How it sends its requests: by default ``makeDefaultTransport()``.
     public init(
         baseURL: URL = defaultBaseURL,
         apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
         apiVersion: String = defaultAPIVersion,
         betas: [String]? = nil,
         model: String,
-        session: HTTPSession = makeDefaultSession(),
+        responseStartTimeout: Duration? = nil,
+        transport: any HTTPTransport = makeDefaultTransport(),
     ) {
         var baseURL = baseURL
         if !baseURL.path.hasSuffix("/") {
@@ -398,7 +419,28 @@ public struct AnthropicLanguageModel: LanguageModel {
         self.apiVersion = apiVersion
         self.betas = betas
         self.model = model
-        self.httpSession = session
+        self.responseStartTimeout = responseStartTimeout
+        self.transport = transport
+    }
+
+    /// Creates a model that sends its requests with `session`.
+    @available(*, deprecated, renamed: "init(baseURL:apiKey:apiVersion:betas:model:transport:)")
+    public init(
+        baseURL: URL = defaultBaseURL,
+        apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
+        apiVersion: String = defaultAPIVersion,
+        betas: [String]? = nil,
+        model: String,
+        session: HTTPSession
+    ) {
+        self.init(
+            baseURL: baseURL,
+            apiKey: tokenProvider(),
+            apiVersion: apiVersion,
+            betas: betas,
+            model: model,
+            transport: session
+        )
     }
 
     public func respond<Content>(
@@ -445,99 +487,144 @@ public struct AnthropicLanguageModel: LanguageModel {
     ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
         let url = baseURL.appendingPathComponent("v1/messages")
         let headers = buildHeaders()
-        let requestContext = session.resolvedRequestContext()
-
-        // Convert available tools to Anthropic format
-        let anthropicTools: [AnthropicTool] = try requestContext.tools.map { tool in
-            try convertToolToAnthropicFormat(tool)
-        }
-
         let responseSchema = type == String.self ? nil : try convertSchemaToAnthropicFormat(schema)
-        let params = try createMessageParams(
-            model: model,
-            system: nil,
-            messages: try requestContext.transcript.toAnthropicMessages(),
-            tools: anthropicTools.isEmpty ? nil : anthropicTools,
-            responseSchema: responseSchema,
-            options: options
-        )
+        var entries: [Transcript.Entry] = []
+        var usage = RequestsUsage()
+        var earlierText = ""
+        var inFlightMessages: [AnthropicMessage] = []
+        let toolRounds = session.toolRoundLimit(for: "Anthropic", options: options)
 
-        let body = try JSONEncoder().encode(params)
-
-        let message: AnthropicMessageResponse = try await httpSession.fetch(
-            .post,
-            url: url,
-            headers: headers,
-            body: body
-        )
-
-        var entries: [Transcript.Entry] = message.content.compactMap { block in
-            switch block {
-            case .thinking(let thinking): return .reasoning(thinking.transcriptReasoning())
-            case .redactedThinking(let redacted): return .reasoning(redacted.transcriptReasoning())
-            default: return nil
-            }
-        }
-        let usage = message.usage?.reportedUsage?.value ?? .zero
-
-        // Handle tool calls, if present
-        let toolUses: [AnthropicToolUse] = message.content.compactMap { block in
-            if case .toolUse(let u) = block { return u }
-            return nil
-        }
-
-        if !toolUses.isEmpty {
-            let resolution = try await resolveToolUses(
-                toolUses,
-                tools: requestContext.tools,
-                session: session
+        while true {
+            let completedEntries = entries
+            let requestContext = try await session.resolvedRequestContext(
+                including: session.usesDynamicProfile ? entries : [],
+                options: options
             )
-            switch resolution {
-            case .stop(let calls):
-                if !calls.isEmpty {
-                    entries.append(.toolCalls(Transcript.ToolCalls(calls)))
+            if let continuation = try await session.profileContinuationResponse(
+                ifSelectedModelDiffersFrom: profileRequestIdentity,
+                requestContext: requestContext,
+                prompt: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                prefixEntries: entries,
+                prefixUsage: usage.total,
+                prefixText: earlierText
+            ) {
+                return continuation
+            }
+            let schemaInstructions = session.schemaInstructions(
+                for: requestContext,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt
+            )
+            let anthropicTools: [AnthropicTool] = try requestContext.tools.map {
+                try convertToolToAnthropicFormat($0)
+            }
+            let params = try createMessageParams(
+                model: model,
+                system: nil,
+                messages: try anthropicMessages(
+                    from: requestContext.transcript.saying(schemaInstructions),
+                    replacing: entries,
+                    with: inFlightMessages,
+                    hasDynamicProfile: requestContext.hasDynamicProfile
+                ),
+                tools: anthropicTools.isEmpty ? nil : anthropicTools,
+                responseSchema: responseSchema,
+                options: requestContext.options
+            )
+            let message: AnthropicMessageResponse = try await transport.fetch(
+                HTTPRequest(method: .post, url: url, headerFields: headers),
+                body: try JSONEncoder().encode(params)
+            )
+            usage.add(message.usage?.reportedUsage)
+
+            let reasoningEntries: [Transcript.Entry] = message.content.compactMap { block in
+                switch block {
+                case .thinking(let thinking): return .reasoning(thinking.transcriptReasoning())
+                case .redactedThinking(let redacted): return .reasoning(redacted.transcriptReasoning())
+                default: return nil
                 }
-                let empty = try emptyResponseContent(for: type)
-                return LanguageModelSession.Response(
-                    content: empty.content,
-                    rawContent: empty.rawContent,
-                    transcriptEntries: ArraySlice(entries),
-                    usage: usage
+            }
+            entries.append(contentsOf: reasoningEntries)
+            let toolUses: [AnthropicToolUse] = message.content.compactMap { block in
+                if case .toolUse(let use) = block { return use }
+                return nil
+            }
+            if !toolUses.isEmpty {
+                try session.recordToolRound(toolRounds, completed: completedEntries)
+                try await session.profileDidProduceEntries(
+                    reasoningEntries,
+                    requestContext: requestContext,
+                    currentRoundEntries: entries
                 )
-            case .invocations(let invocations):
-                if !invocations.isEmpty {
-                    entries.append(.toolCalls(Transcript.ToolCalls(invocations.map(\.call))))
+                let (callsEntry, resolution) = try await resolveToolUses(
+                    toolUses,
+                    requestContext: requestContext,
+                    currentRoundEntries: entries,
+                    session: session
+                )
+                switch resolution {
+                case .stop:
+                    entries.append(.toolCalls(callsEntry))
+                    return try stoppedResponse(
+                        generating: type,
+                        provider: "Anthropic",
+                        transcriptEntries: entries,
+                        requests: usage
+                    )
+                case .invocations(let invocations):
+                    entries.append(.toolCalls(callsEntry))
                     for invocation in invocations {
                         entries.append(.toolOutput(invocation.output))
                     }
+                    inFlightMessages.append(.init(role: .assistant, content: message.content))
+                    let results: [AnthropicContent] = try invocations.map { invocation in
+                        .toolResult(
+                            .init(
+                                toolUseId: invocation.call.id,
+                                content: try convertSegmentsToAnthropicContent(
+                                    invocation.output.segments,
+                                    isToolOutput: true
+                                )
+                            )
+                        )
+                    }
+                    inFlightMessages.append(.init(role: .user, content: results))
+                    if type == String.self {
+                        earlierText += message.content.compactMap { block -> String? in
+                            if case .text(let text) = block { return text.text }
+                            return nil
+                        }.joined()
+                    }
+                    continue
                 }
             }
-        }
 
-        let text = message.content.compactMap { block -> String? in
-            switch block {
-            case .text(let t): return t.text
-            default: return nil
+            let text =
+                earlierText
+                + message.content.compactMap { block -> String? in
+                    if case .text(let text) = block { return text.text }
+                    return nil
+                }.joined()
+            if type == String.self {
+                return .init(
+                    content: text as! Content,
+                    rawContent: GeneratedContent(text),
+                    transcriptEntries: ArraySlice(entries),
+                    requests: usage
+                )
             }
-        }.joined()
-
-        if type == String.self {
-            return LanguageModelSession.Response(
-                content: text as! Content,
-                rawContent: GeneratedContent(text),
+            let rawContent = try GeneratedContent(json: text)
+            return .init(
+                content: try Content(rawContent),
+                rawContent: rawContent,
                 transcriptEntries: ArraySlice(entries),
-                usage: usage
+                requests: usage
             )
         }
-
-        let rawContent = try GeneratedContent(json: text)
-        let content = try Content(rawContent)
-        return LanguageModelSession.Response(
-            content: content,
-            rawContent: rawContent,
-            transcriptEntries: ArraySlice(entries),
-            usage: usage
-        )
     }
 
     public func streamResponse<Content>(
@@ -593,26 +680,60 @@ public struct AnthropicLanguageModel: LanguageModel {
                         type == String.self ? nil : try convertSchemaToAnthropicFormat(schema)
                     var inFlightMessages: [AnthropicMessage] = []
                     var state = StreamingResponseState<Content>()
-                    var toolRounds = ToolRoundLimit(provider: "Anthropic", options: options)
+                    let toolRounds = session.toolRoundLimit(for: "Anthropic", options: options)
                     while true {
                         try Task.checkCancellation()
-                        let requestContext = session.resolvedRequestContext()
+                        let completedEntries = state.entries
+                        let requestContext = try await session.resolvedRequestContext(
+                            including: session.usesDynamicProfile ? state.entries : [],
+                            options: options
+                        )
+                        if let handoff = session.profileContinuationStream(
+                            ifSelectedModelDiffersFrom: profileRequestIdentity,
+                            requestContext: requestContext,
+                            prompt: prompt,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt,
+                            prefixEntries: state.entries,
+                            prefixUsage: state.requests.total,
+                            prefixText: state.responseText
+                        ) {
+                            for try await snapshot in handoff { continuation.yield(snapshot) }
+                            continuation.finish()
+                            return
+                        }
+                        let schemaInstructions = session.schemaInstructions(
+                            for: requestContext,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt
+                        )
                         let anthropicTools: [AnthropicTool] = try requestContext.tools.map {
                             try convertToolToAnthropicFormat($0)
                         }
-                        let messages = try requestContext.transcript.toAnthropicMessages() + inFlightMessages
+                        let messages = try anthropicMessages(
+                            from: requestContext.transcript.saying(schemaInstructions),
+                            replacing: state.entries,
+                            with: inFlightMessages,
+                            hasDynamicProfile: requestContext.hasDynamicProfile
+                        )
                         var params = try createMessageParams(
                             model: model,
                             system: nil,
                             messages: messages,
                             tools: anthropicTools.isEmpty ? nil : anthropicTools,
                             responseSchema: responseSchema,
-                            options: options
+                            options: requestContext.options
                         )
                         params["stream"] = .bool(true)
                         let body = try JSONEncoder().encode(params)
                         let events: AsyncThrowingStream<AnthropicStreamEvent, any Error> =
-                            httpSession.fetchEventStream(.post, url: url, headers: headers, body: body)
+                            transport.fetchEventStream(
+                                HTTPRequest(method: .post, url: url, headerFields: headers),
+                                body: body,
+                                timeout: responseStartTimeout
+                            )
                         var blocks: [Int: AnthropicStreamBlock] = [:]
                         var lastSnapshot: LanguageModelSession.ResponseStream<Content>.Snapshot?
 
@@ -622,7 +743,7 @@ public struct AnthropicLanguageModel: LanguageModel {
                                 var snapshot: LanguageModelSession.ResponseStream<Content>.Snapshot =
                                     try? partialSnapshot(from: state.text)
                             else { return nil }
-                            snapshot.usage = state.totalUsage
+                            snapshot.requests = state.requests
                             snapshot.transcriptEntries = ArraySlice(state.entries)
                             return snapshot
                         }
@@ -671,7 +792,7 @@ public struct AnthropicLanguageModel: LanguageModel {
                                 state.usage.merge(delta.usage?.reportedUsage)
                                 if delta.usage?.reportedUsage != nil {
                                     if var current = lastSnapshot {
-                                        current.usage = state.totalUsage
+                                        current.requests = state.requests
                                         lastSnapshot = current
                                         continuation.yield(current)
                                     } else if let current = state.snapshot() {
@@ -695,20 +816,27 @@ public struct AnthropicLanguageModel: LanguageModel {
                         }
                         guard !toolUses.isEmpty else { break }
                         try Task.checkCancellation()
-                        try toolRounds.record(completed: state.entries)
-                        switch try await resolveToolUses(
+                        try session.recordToolRound(toolRounds, completed: completedEntries)
+                        try await session.profileDidProduceEntries(
+                            state.entries,
+                            requestContext: requestContext,
+                            currentRoundEntries: state.entries
+                        )
+                        let (callsEntry, resolution) = try await resolveToolUses(
                             toolUses,
-                            tools: requestContext.tools,
+                            requestContext: requestContext,
+                            currentRoundEntries: state.entries,
                             session: session
-                        ) {
-                        case .stop(let calls):
-                            state.entries.append(.toolCalls(Transcript.ToolCalls(calls)))
-                            continuation.yield(try state.stoppedSnapshot())
+                        )
+                        switch resolution {
+                        case .stop:
+                            state.entries.append(.toolCalls(callsEntry))
+                            continuation.yield(try state.stoppedSnapshot(provider: "Anthropic"))
                             continuation.finish()
                             return
                         case .invocations(let invocations):
                             inFlightMessages.append(.init(role: .assistant, content: content))
-                            state.entries.append(.toolCalls(Transcript.ToolCalls(invocations.map(\.call))))
+                            state.entries.append(.toolCalls(callsEntry))
                             var results: [AnthropicContent] = []
                             for invocation in invocations {
                                 state.entries.append(.toolOutput(invocation.output))
@@ -716,7 +844,10 @@ public struct AnthropicLanguageModel: LanguageModel {
                                     .toolResult(
                                         .init(
                                             toolUseId: invocation.call.id,
-                                            content: convertSegmentsToAnthropicContent(invocation.output.segments)
+                                            content: try convertSegmentsToAnthropicContent(
+                                                invocation.output.segments,
+                                                isToolOutput: true
+                                            )
                                         )
                                     )
                                 )
@@ -738,17 +869,51 @@ public struct AnthropicLanguageModel: LanguageModel {
         return LanguageModelSession.ResponseStream(stream: stream)
     }
 
-    private func buildHeaders() -> [String: String] {
-        var headers: [String: String] = [
-            "x-api-key": tokenProvider(),
-            "anthropic-version": apiVersion,
+    private func buildHeaders() -> HTTPFields {
+        var headers: HTTPFields = [
+            .anthropicAPIKey: tokenProvider(),
+            .anthropicVersion: apiVersion,
         ]
 
         if let betas = betas, !betas.isEmpty {
-            headers["anthropic-beta"] = betas.joined(separator: ",")
+            headers[.anthropicBeta] = betas.joined(separator: ",")
         }
 
         return headers
+    }
+}
+
+// MARK: - Deprecated Tool Choices
+
+/// Creates the deprecated cases of the Anthropic tool choice for its decoder.
+///
+/// Swift warns wherever code creates a deprecated enum case,
+/// except in a deprecated declaration.
+/// The decoder must still create these cases,
+/// so it calls a deprecated witness through this protocol's requirement,
+/// which Swift doesn't report.
+private protocol AnthropicDeprecatedToolChoices {
+    /// Returns the deprecated case for a `type` value other than `"tool"`.
+    static func deprecatedCase(type: String) -> Self
+}
+
+extension AnthropicDeprecatedToolChoices {
+    /// Returns the deprecated case for a `type` value other than `"tool"`,
+    /// without a deprecation warning.
+    static func decodedDeprecatedCase(type: String) -> Self {
+        deprecatedCase(type: type)
+    }
+}
+
+extension AnthropicLanguageModel.CustomGenerationOptions.ToolChoice: AnthropicDeprecatedToolChoices {
+    @available(*, deprecated)
+    fileprivate static func deprecatedCase(type: String) -> Self {
+        switch type {
+        case "any": .any
+        case "none": .disabled
+        // An unknown type decodes as `auto`.
+        default: .auto
+        }
     }
 }
 
@@ -773,6 +938,16 @@ private func createMessageParams(
     }
     if let tools, !tools.isEmpty {
         params["tools"] = try JSONValue(tools)
+        // Sent only with tools. A custom `toolChoice` or `extraBody` overrides it below.
+        if let toolCallingMode = options.toolCallingMode {
+            let type =
+                switch toolCallingMode.kind {
+                case .allowed: "auto"
+                case .required: "any"
+                case .disallowed: "none"
+                }
+            params["tool_choice"] = .object(["type": .string(type)])
+        }
     }
     if let responseSchema {
         // Structured outputs: https://platform.claude.com/docs/en/build-with-claude/structured-outputs
@@ -856,6 +1031,21 @@ private func createMessageParams(
 
 // MARK: - Tool Invocation Handling
 
+private func anthropicMessages(
+    from transcript: Transcript,
+    replacing currentRoundEntries: [Transcript.Entry],
+    with continuation: [AnthropicMessage],
+    hasDynamicProfile: Bool
+) throws -> [AnthropicMessage] {
+    try toolContinuationMessages(
+        from: transcript,
+        replacing: currentRoundEntries,
+        with: continuation,
+        hasDynamicProfile: hasDynamicProfile,
+        convert: { try $0.toAnthropicMessages() }
+    )
+}
+
 private struct ToolInvocationResult {
     let call: Transcript.ToolCall
     let output: Transcript.ToolOutput
@@ -864,27 +1054,6 @@ private struct ToolInvocationResult {
 private enum ToolResolutionOutcome {
     case stop(calls: [Transcript.ToolCall])
     case invocations([ToolInvocationResult])
-}
-
-private func emptyResponseContent<Content: Generable>(
-    for type: Content.Type
-) throws -> (content: Content, rawContent: GeneratedContent) {
-    if type == String.self {
-        let raw = GeneratedContent("")
-        return ("" as! Content, raw)
-    }
-
-    let emptyObject = GeneratedContent(properties: [:])
-    if let content = try? Content(emptyObject) {
-        return (content, emptyObject)
-    }
-
-    let nullContent = GeneratedContent(kind: .null)
-    if let content = try? Content(nullContent) {
-        return (content, nullContent)
-    }
-
-    throw GeneratedContentError.typeMismatch
 }
 
 private func partialSnapshot<Content: Generable>(
@@ -901,18 +1070,10 @@ private func convertSchemaToAnthropicFormat(_ schema: GenerationSchema) throws -
 
 private func resolveToolUses(
     _ toolUses: [AnthropicToolUse],
-    tools: [any Tool],
+    requestContext: LanguageModelSession.RequestContext,
+    currentRoundEntries: [Transcript.Entry],
     session: LanguageModelSession
-) async throws -> ToolResolutionOutcome {
-    if toolUses.isEmpty { return .invocations([]) }
-
-    var toolsByName: [String: any Tool] = [:]
-    for tool in tools {
-        if toolsByName[tool.name] == nil {
-            toolsByName[tool.name] = tool
-        }
-    }
-
+) async throws -> (calls: Transcript.ToolCalls, outcome: ToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
     transcriptCalls.reserveCapacity(toolUses.count)
     for use in toolUses {
@@ -927,82 +1088,18 @@ private func resolveToolUses(
         )
     }
 
-    if let delegate = session.toolExecutionDelegate {
-        await delegate.didGenerateToolCalls(transcriptCalls, in: session)
+    let callsEntry = Transcript.ToolCalls(transcriptCalls)
+    let entries = currentRoundEntries + [.toolCalls(callsEntry)]
+    switch try await session.resolveProfileToolCalls(
+        transcriptCalls,
+        requestContext: requestContext,
+        currentRoundEntries: entries
+    ) {
+    case .stop(let calls):
+        return (callsEntry, .stop(calls: calls))
+    case .invocations(let invocations):
+        return (callsEntry, .invocations(invocations.map { .init(call: $0.call, output: $0.output) }))
     }
-
-    guard !transcriptCalls.isEmpty else { return .invocations([]) }
-
-    var decisions: [ToolExecutionDecision] = []
-    decisions.reserveCapacity(transcriptCalls.count)
-
-    if let delegate = session.toolExecutionDelegate {
-        for call in transcriptCalls {
-            let decision = await delegate.toolCallDecision(for: call, in: session)
-            if case .stop = decision {
-                return .stop(calls: transcriptCalls)
-            }
-            decisions.append(decision)
-        }
-    } else {
-        decisions = Array(repeating: .execute, count: transcriptCalls.count)
-    }
-
-    var results: [ToolInvocationResult] = []
-    results.reserveCapacity(transcriptCalls.count)
-
-    for (index, call) in transcriptCalls.enumerated() {
-        switch decisions[index] {
-        case .stop:
-            // This branch should be unreachable because `.stop` returns during decision collection.
-            // Keep it as a defensive guard in case that logic changes.
-            return .stop(calls: transcriptCalls)
-        case .provideOutput(let segments):
-            let output = Transcript.ToolOutput(
-                id: call.id,
-                toolName: call.toolName,
-                segments: segments
-            )
-            if let delegate = session.toolExecutionDelegate {
-                await delegate.didExecuteToolCall(call, output: output, in: session)
-            }
-            results.append(ToolInvocationResult(call: call, output: output))
-        case .execute:
-            guard let tool = toolsByName[call.toolName] else {
-                let message = Transcript.Segment.text(.init(content: "Tool not found: \(call.toolName)"))
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: call.toolName,
-                    segments: [message]
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(ToolInvocationResult(call: call, output: output))
-                continue
-            }
-
-            do {
-                let segments = try await tool.makeOutputSegments(from: call.arguments)
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: tool.name,
-                    segments: segments
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(ToolInvocationResult(call: call, output: output))
-            } catch {
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didFailToolCall(call, error: error, in: session)
-                }
-                throw LanguageModelSession.ToolCallError(tool: tool, underlyingError: error)
-            }
-        }
-    }
-
-    return .invocations(results)
 }
 
 // Convert our GenerationSchema into Anthropic's expected JSON Schema payload
@@ -1029,18 +1126,18 @@ extension Transcript {
                 messages.append(
                     .init(
                         role: .user,
-                        content: convertSegmentsToAnthropicContent(instructions.segments)
+                        content: try convertSegmentsToAnthropicContent(instructions.segments)
                     )
                 )
             case .prompt(let prompt):
                 messages.append(
                     .init(
                         role: .user,
-                        content: convertSegmentsToAnthropicContent(prompt.segments)
+                        content: try convertSegmentsToAnthropicContent(prompt.segments)
                     )
                 )
             case .reasoning(let reasoning):
-                guard reasoning.metadata["provider"] == GeneratedContent("anthropic") else {
+                guard reasoning.origin == .anthropic else {
                     // Foreign reasoning remains display history, not Anthropic replay state.
                     continue
                 }
@@ -1063,7 +1160,7 @@ extension Transcript {
             case .response(let response):
                 // Anthropic rejects text blocks without non-whitespace text,
                 // such as the empty response of a turn that only called tools.
-                let content = convertSegmentsToAnthropicContent(response.segments).filter { block in
+                let content = try convertSegmentsToAnthropicContent(response.segments).filter { block in
                     guard case .text(let text) = block else { return true }
                     return !text.text.allSatisfy(\.isWhitespace)
                 }
@@ -1091,7 +1188,10 @@ extension Transcript {
                             .toolResult(
                                 AnthropicToolResult(
                                     toolUseId: toolOutput.id,
-                                    content: convertSegmentsToAnthropicContent(toolOutput.segments)
+                                    content: try convertSegmentsToAnthropicContent(
+                                        toolOutput.segments,
+                                        isToolOutput: true
+                                    )
                                 )
                             )
                         ]
@@ -1175,7 +1275,8 @@ private struct AnthropicRedactedThinking: Codable, Sendable {
     func transcriptReasoning(id: String = UUID().uuidString) -> Transcript.Reasoning {
         .init(
             id: id,
-            metadata: ["provider": GeneratedContent("anthropic"), "isRedacted": GeneratedContent(true)],
+            origin: .anthropic,
+            metadata: ["isRedacted": GeneratedContent(true)],
             segments: [],
             signature: Data(data.utf8)
         )
@@ -1237,14 +1338,17 @@ private extension AnthropicThinking {
     func transcriptReasoning(id: String = UUID().uuidString) -> Transcript.Reasoning {
         .init(
             id: id,
-            metadata: ["provider": GeneratedContent("anthropic")],
+            origin: .anthropic,
             segments: [.text(.init(id: id + ":text", content: thinking))],
             signature: signature.isEmpty ? nil : Data(signature.utf8)
         )
     }
 }
 
-private func convertSegmentsToAnthropicContent(_ segments: [Transcript.Segment]) -> [AnthropicContent] {
+private func convertSegmentsToAnthropicContent(
+    _ segments: [Transcript.Segment],
+    isToolOutput: Bool = false
+) throws -> [AnthropicContent] {
     var blocks: [AnthropicContent] = []
     blocks.reserveCapacity(segments.count)
     for segment in segments {
@@ -1256,13 +1360,52 @@ private func convertSegmentsToAnthropicContent(_ segments: [Transcript.Segment])
         case .image(let img):
             switch img.source {
             case .url(let url):
-                blocks.append(.image(AnthropicImage(url: url.absoluteString)))
+                if url.isFileURL {
+                    let mimeType: String
+                    switch url.pathExtension.lowercased() {
+                    case "jpg", "jpeg": mimeType = "image/jpeg"
+                    case "png": mimeType = "image/png"
+                    case "gif": mimeType = "image/gif"
+                    case "webp": mimeType = "image/webp"
+                    default:
+                        if isToolOutput {
+                            blocks.append(.text(AnthropicText(text: "<image>")))
+                            continue
+                        }
+                        throw AnthropicImageAttachmentError.unsupportedImageType(url)
+                    }
+                    blocks.append(
+                        .image(
+                            AnthropicImage(
+                                base64Data: try Data(contentsOf: url).base64EncodedString(),
+                                mimeType: mimeType
+                            )
+                        )
+                    )
+                } else {
+                    blocks.append(.image(AnthropicImage(url: url.absoluteString)))
+                }
             case .data(let data, let mimeType):
+                if isToolOutput && !["image/jpeg", "image/png", "image/gif", "image/webp"].contains(mimeType) {
+                    blocks.append(.text(AnthropicText(text: "<image>")))
+                    continue
+                }
                 blocks.append(.image(AnthropicImage(base64Data: data.base64EncodedString(), mimeType: mimeType)))
             }
         }
     }
     return blocks
+}
+
+private enum AnthropicImageAttachmentError: LocalizedError {
+    case unsupportedImageType(URL)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedImageType(let url):
+            "Anthropic image attachments support PNG, JPEG, GIF, and WebP files; cannot determine a supported MIME type for \(url.lastPathComponent)."
+        }
+    }
 }
 
 private struct AnthropicToolUse: Codable, Sendable {
@@ -1576,4 +1719,10 @@ private struct AnthropicUsage: Codable, Sendable {
             metadata: metadata
         ).normalized
     }
+}
+
+extension HTTPField.Name {
+    fileprivate static let anthropicAPIKey = Self("x-api-key")!
+    fileprivate static let anthropicVersion = Self("anthropic-version")!
+    fileprivate static let anthropicBeta = Self("anthropic-beta")!
 }

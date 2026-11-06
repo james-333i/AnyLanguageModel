@@ -1,4 +1,8 @@
 import Foundation
+import HTTPTypes
+#if !os(WASI)
+    import HTTPTypesFoundation
+#endif
 import JSONSchema
 
 #if canImport(FoundationNetworking)
@@ -20,7 +24,7 @@ import JSONSchema
 ///     model: "openai/gpt-4o-mini"
 /// )
 /// ```
-public struct OpenResponsesLanguageModel: LanguageModel {
+public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// The reason the model is unavailable.
     /// This model is always available.
     public typealias UnavailableReason = Never
@@ -35,6 +39,16 @@ public struct OpenResponsesLanguageModel: LanguageModel {
     /// reasoning/text options. Use ``extraBody`` for parameters not yet modeled.
     public struct CustomGenerationOptions: AnyLanguageModel.CustomGenerationOptions, Codable, Sendable {
         /// Controls which tool the model should use, if any.
+        ///
+        /// Use ``ToolChoice/function(name:)`` to make the model call a specific function,
+        /// or ``ToolChoice/allowedTools(tools:mode:)``
+        /// to restrict the model to some of the tools.
+        /// To let the model choose whether to call tools,
+        /// to require a tool call, or to prevent tool calls,
+        /// set ``GenerationOptions/toolCallingMode`` instead;
+        /// the cases of ``ToolChoice`` for those modes are deprecated.
+        ///
+        /// When set, it takes precedence over ``GenerationOptions/toolCallingMode``.
         public var toolChoice: ToolChoice?
 
         /// The list of tools that are permitted for this request.
@@ -88,12 +102,21 @@ public struct OpenResponsesLanguageModel: LanguageModel {
 
         /// Controls which tool the model should use, if any.
         /// See [tool_choice](https://www.openresponses.org/reference#tool_choice) in the Open Responses reference.
+        ///
+        /// Use ``function(name:)`` to make the model call a specific function,
+        /// or ``allowedTools(tools:mode:)`` to restrict the model to some of the tools.
+        /// The other cases are deprecated
+        /// in favor of ``GenerationOptions/toolCallingMode``,
+        /// which works with every model that supports tool calling.
         public enum ToolChoice: Hashable, Codable, Sendable {
             /// Restrict the model from calling any tools.
+            @available(*, deprecated, message: "Set `GenerationOptions.toolCallingMode` to `.disallowed` instead.")
             case none
             /// Let the model choose the tools from among the provided set.
+            @available(*, deprecated, message: "Set `GenerationOptions.toolCallingMode` to `.allowed` instead.")
             case auto
             /// Require the model to call a tool.
+            @available(*, deprecated, message: "Set `GenerationOptions.toolCallingMode` to `.required` instead.")
             case required
             /// Require the model to call the named function.
             case function(name: String)
@@ -156,16 +179,13 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                 if let singleValueContainer = try? decoder.singleValueContainer(),
                     let stringValue = try? singleValueContainer.decode(String.self)
                 {
-                    switch stringValue {
-                    case "none": self = .none
-                    case "auto": self = .auto
-                    case "required": self = .required
-                    default:
+                    guard let choice = Self.decodedDeprecatedCase(stringValue) else {
                         throw DecodingError.dataCorruptedError(
                             in: singleValueContainer,
                             debugDescription: "Invalid tool_choice string value: \(stringValue)"
                         )
                     }
+                    self = choice
                     return
                 }
                 let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -368,7 +388,12 @@ public struct OpenResponsesLanguageModel: LanguageModel {
     /// Model identifier to use for generation.
     public let model: String
 
-    private let httpSession: HTTPSession
+    /// How long to wait for a streamed response to start. With URLSession, it's how long to
+    /// wait for each part of the response, so it applies while the response streams too.
+    public let responseStartTimeout: Duration?
+
+    private let transport: any HTTPTransport
+    let profileRequestIdentity = UUID()
 
     /// Creates an Open Responses language model.
     ///
@@ -376,12 +401,17 @@ public struct OpenResponsesLanguageModel: LanguageModel {
     ///   - baseURL: Base URL for the API (e.g. `https://api.openai.com/v1/` or `https://openrouter.ai/api/v1/`). Must end with `/`.
     ///   - apiKey: API key or closure that returns it.
     ///   - model: Model identifier (e.g. `gpt-4o-mini` or provider-specific id).
-    ///   - session: The HTTP session or client used for network requests.
+    ///   - responseStartTimeout: How long to wait for a streamed response to start, or `nil`, the
+    ///     default, for the transport to decide: a URL session waits as its configuration says, and
+    ///     AsyncHTTPClient up to 180 seconds. On Linux, a URL session waits whole seconds, so it
+    ///     rounds up to the next one.
+    ///   - transport: How it sends its requests: by default ``makeDefaultTransport()``.
     public init(
         baseURL: URL,
         apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
         model: String,
-        session: HTTPSession = makeDefaultSession(),
+        responseStartTimeout: Duration? = nil,
+        transport: any HTTPTransport = makeDefaultTransport(),
     ) {
         var baseURL = baseURL
         if !baseURL.path.hasSuffix("/") {
@@ -390,7 +420,19 @@ public struct OpenResponsesLanguageModel: LanguageModel {
         self.baseURL = baseURL
         self.tokenProvider = tokenProvider
         self.model = model
-        self.httpSession = session
+        self.responseStartTimeout = responseStartTimeout
+        self.transport = transport
+    }
+
+    /// Creates a model that sends its requests with `session`.
+    @available(*, deprecated, renamed: "init(baseURL:apiKey:model:transport:)")
+    public init(
+        baseURL: URL,
+        apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
+        model: String,
+        session: HTTPSession
+    ) {
+        self.init(baseURL: baseURL, apiKey: tokenProvider(), model: model, transport: session)
     }
 
     public func respond<Content>(
@@ -436,8 +478,10 @@ public struct OpenResponsesLanguageModel: LanguageModel {
         options: GenerationOptions
     ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
         return try await respondWithOpenResponses(
+            prompt: prompt,
             generating: type,
             schema: schema,
+            includeSchemaInPrompt: includeSchemaInPrompt,
             options: options,
             session: session
         )
@@ -494,37 +538,72 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                 do {
                     var inFlightMessages: [OpenResponsesMessage] = []
                     var state = StreamingResponseState<Content>(wrapperProperty: responseSchema.wrapperProperty)
-                    var toolRounds = ToolRoundLimit(provider: "Open Responses", options: options)
+                    let toolRounds = session.toolRoundLimit(for: "Open Responses", options: options)
                     while true {
                         try Task.checkCancellation()
-                        let requestContext = session.resolvedRequestContext()
+                        let requestContext = try await session.resolvedRequestContext(
+                            including: session.usesDynamicProfile ? state.entries : [],
+                            options: options
+                        )
+                        if let handoff = session.profileContinuationStream(
+                            ifSelectedModelDiffersFrom: profileRequestIdentity,
+                            requestContext: requestContext,
+                            prompt: prompt,
+                            generating: type,
+                            schema: schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt,
+                            prefixEntries: state.entries,
+                            prefixUsage: state.requests.total,
+                            prefixText: state.responseText
+                        ) {
+                            for try await snapshot in handoff { continuation.yield(snapshot) }
+                            continuation.finish()
+                            return
+                        }
+                        let schemaInstructions = session.schemaInstructions(
+                            for: requestContext,
+                            generating: type,
+                            schema: responseSchema.schema,
+                            includeSchemaInPrompt: includeSchemaInPrompt
+                        )
                         let tools: [OpenResponsesTool]? =
                             requestContext.tools.isEmpty
                             ? nil : requestContext.tools.map(convertToolToOpenResponsesFormat)
-                        let messages = requestContext.transcript.toOpenResponsesMessages() + inFlightMessages
+                        let messages = openResponsesMessages(
+                            from: requestContext.transcript.saying(schemaInstructions),
+                            replacing: state.entries,
+                            with: inFlightMessages,
+                            hasDynamicProfile: requestContext.hasDynamicProfile
+                        )
                         let params = try OpenResponsesAPI.createRequestBody(
                             model: model,
                             messages: messages,
                             tools: tools,
                             generating: type,
                             schema: responseSchema.schema,
-                            options: options,
+                            options: requestContext.options,
                             stream: true
                         )
                         let body = try JSONEncoder().encode(params)
                         let events: AsyncThrowingStream<OpenResponsesStreamEvent, any Error> =
-                            httpSession.fetchEventStream(
-                                .post,
-                                url: url,
-                                headers: ["Authorization": "Bearer \(tokenProvider())"],
-                                body: body
+                            transport.fetchEventStream(
+                                HTTPRequest(
+                                    method: .post,
+                                    url: url,
+                                    headerFields: [.authorization: "Bearer \(tokenProvider())"]
+                                ),
+                                body: body,
+                                timeout: responseStartTimeout
                             )
                         var toolCalls: [OpenResponsesToolCall] = []
                         responseEvents: for try await event in events {
                             switch event {
                             case .outputTextDelta(let delta):
                                 state.text += delta
-                                if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                                let metadata = responseContentMetadata(state.responseText, roundText: state.text)
+                                if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    continuation.yield(snapshot)
+                                }
                             case .completed(let response):
                                 state.usage.merge(response?.usage?.reportedUsage)
                                 // The completed response contains full tool arguments and
@@ -537,7 +616,10 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                                         )
                                     }
                                 }
-                                if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                                let metadata = responseContentMetadata(state.responseText, roundText: state.text)
+                                if let snapshot = state.snapshot(providerMetadata: metadata) {
+                                    continuation.yield(snapshot)
+                                }
                                 break responseEvents
                             case .failed(let failure):
                                 throw OpenResponsesLanguageModelError.streamFailed(
@@ -550,19 +632,27 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                         }
                         guard !toolCalls.isEmpty else { break }
                         try Task.checkCancellation()
-                        try toolRounds.record(completed: state.entries)
-                        switch try await resolveToolCalls(
+                        try session.recordToolRound(toolRounds, completed: state.entries)
+                        let (callsEntry, resolution) = try await resolveToolCalls(
                             toolCalls,
-                            tools: requestContext.tools,
+                            requestContext: requestContext,
+                            currentRoundEntries: state.entries,
+                            providerMetadata: assistantContentMetadata(state.text),
                             session: session
-                        ) {
-                        case .stop(let calls):
-                            state.entries.append(.toolCalls(Transcript.ToolCalls(calls)))
-                            continuation.yield(try state.stoppedSnapshot())
+                        )
+                        switch resolution {
+                        case .stop:
+                            state.entries.append(.toolCalls(callsEntry))
+                            continuation.yield(
+                                try state.stoppedSnapshot(
+                                    provider: "Open Responses",
+                                    providerMetadata: responseContentMetadata(state.responseText, roundText: "")
+                                )
+                            )
                             continuation.finish()
                             return
                         case .invocations(let invocations):
-                            state.entries.append(.toolCalls(Transcript.ToolCalls(invocations.map(\.call))))
+                            state.entries.append(.toolCalls(callsEntry))
                             for invocation in invocations {
                                 state.entries.append(.toolOutput(invocation.output))
                                 inFlightMessages.append(
@@ -575,7 +665,8 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                                 )
                             }
                         }
-                        if let snapshot = state.snapshot() { continuation.yield(snapshot) }
+                        let metadata = responseContentMetadata(state.responseText, roundText: "")
+                        if let snapshot = state.snapshot(providerMetadata: metadata) { continuation.yield(snapshot) }
                         state.beginNextRound()
                     }
                     continuation.finish()
@@ -590,43 +681,72 @@ public struct OpenResponsesLanguageModel: LanguageModel {
 
     /// Sends a non-streaming request to the Open Responses API and returns the parsed response.
     private func respondWithOpenResponses<Content>(
+        prompt: Prompt,
         generating type: Content.Type,
         schema: GenerationSchema,
+        includeSchemaInPrompt: Bool,
         options: GenerationOptions,
         session: LanguageModelSession
     ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
         // Open Responses follows OpenAI's structured outputs, which need an object root.
         let responseSchema = ProviderResponseSchema(schema, generating: type, wrapping: .nonObjectRoots)
         var entries: [Transcript.Entry] = []
-        var usage = ReportedUsage()
+        var usage = RequestsUsage()
         var text = ""
         // The text of earlier tool rounds, which string responses include.
         var earlierText = ""
+        // The text of the final round, which replay sends as the response.
+        var roundText = ""
         var lastOutput: [JSONValue]?
         var inFlightMessages: [OpenResponsesMessage] = []
         let url = baseURL.appendingPathComponent("responses")
 
-        var toolRounds = ToolRoundLimit(provider: "Open Responses", options: options)
+        let toolRounds = session.toolRoundLimit(for: "Open Responses", options: options)
         while true {
-            let requestContext = session.resolvedRequestContext()
+            let requestContext = try await session.resolvedRequestContext(
+                including: session.usesDynamicProfile ? entries : [],
+                options: options
+            )
+            if let continuation = try await session.profileContinuationResponse(
+                ifSelectedModelDiffersFrom: profileRequestIdentity,
+                requestContext: requestContext,
+                prompt: prompt,
+                generating: type,
+                schema: schema,
+                includeSchemaInPrompt: includeSchemaInPrompt,
+                prefixEntries: entries,
+                prefixUsage: usage.total,
+                prefixText: earlierText
+            ) {
+                return continuation
+            }
+            let schemaInstructions = session.schemaInstructions(
+                for: requestContext,
+                generating: type,
+                schema: responseSchema.schema,
+                includeSchemaInPrompt: includeSchemaInPrompt
+            )
             let tools: [OpenResponsesTool]? =
                 requestContext.tools.isEmpty
                 ? nil : requestContext.tools.map(convertToolToOpenResponsesFormat)
-            let messages = requestContext.transcript.toOpenResponsesMessages() + inFlightMessages
+            let messages = openResponsesMessages(
+                from: requestContext.transcript.saying(schemaInstructions),
+                replacing: entries,
+                with: inFlightMessages,
+                hasDynamicProfile: requestContext.hasDynamicProfile
+            )
             let params = try OpenResponsesAPI.createRequestBody(
                 model: model,
                 messages: messages,
                 tools: tools,
                 generating: type,
                 schema: responseSchema.schema,
-                options: options,
+                options: requestContext.options,
                 stream: false
             )
             let body = try JSONEncoder().encode(params)
-            let resp: OpenResponsesAPI.Response = try await httpSession.fetch(
-                .post,
-                url: url,
-                headers: ["Authorization": "Bearer \(tokenProvider())"],
+            let resp: OpenResponsesAPI.Response = try await transport.fetch(
+                HTTPRequest(method: .post, url: url, headerFields: [.authorization: "Bearer \(tokenProvider())"]),
                 body: body
             )
 
@@ -634,6 +754,7 @@ public struct OpenResponsesLanguageModel: LanguageModel {
 
             let toolCalls = extractToolCallsFromOutput(resp.output)
             lastOutput = resp.output
+            roundText = resp.outputText ?? extractTextFromOutput(resp.output) ?? ""
             if !toolCalls.isEmpty {
                 if let output = resp.output {
                     for item in output {
@@ -642,27 +763,29 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                         )
                     }
                 }
-                try toolRounds.record(completed: entries)
-                let resolution = try await resolveToolCalls(
+                try session.recordToolRound(toolRounds, completed: entries)
+                let (callsEntry, resolution) = try await resolveToolCalls(
                     toolCalls,
-                    tools: requestContext.tools,
+                    requestContext: requestContext,
+                    currentRoundEntries: entries,
+                    providerMetadata: assistantContentMetadata(roundText),
                     session: session
                 )
                 switch resolution {
                 case .stop(let calls):
                     if !calls.isEmpty {
-                        entries.append(.toolCalls(Transcript.ToolCalls(calls)))
+                        entries.append(.toolCalls(callsEntry))
                     }
-                    let empty = try emptyResponseContent(for: type)
-                    return LanguageModelSession.Response(
-                        content: empty.content,
-                        rawContent: empty.rawContent,
-                        transcriptEntries: ArraySlice(entries),
-                        usage: usage.value
+                    return try stoppedResponse(
+                        generating: type,
+                        provider: "Open Responses",
+                        transcriptEntries: entries,
+                        requests: usage,
+                        providerMetadata: stoppedResponseContentMetadata
                     )
                 case .invocations(let invocations):
                     if !invocations.isEmpty {
-                        entries.append(.toolCalls(Transcript.ToolCalls(invocations.map { $0.call })))
+                        entries.append(.toolCalls(callsEntry))
                         for inv in invocations {
                             entries.append(.toolOutput(inv.output))
                             inFlightMessages.append(
@@ -672,15 +795,13 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                                 )
                             )
                         }
-                        if type == String.self {
-                            earlierText += resp.outputText ?? extractTextFromOutput(resp.output) ?? ""
-                        }
+                        if type == String.self { earlierText += roundText }
                         continue
                     }
                 }
             }
 
-            text = earlierText + (resp.outputText ?? extractTextFromOutput(resp.output) ?? "")
+            text = earlierText + roundText
             break
         }
 
@@ -689,7 +810,8 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                 content: text as! Content,
                 rawContent: GeneratedContent(text),
                 transcriptEntries: ArraySlice(entries),
-                usage: usage.value
+                requests: usage,
+                providerMetadata: responseContentMetadata(text, roundText: roundText)
             )
         }
         if let jsonString = extractJSONFromOutput(lastOutput) {
@@ -699,22 +821,12 @@ public struct OpenResponsesLanguageModel: LanguageModel {
                 content: content,
                 rawContent: generatedContent,
                 transcriptEntries: ArraySlice(entries),
-                usage: usage.value
+                requests: usage
             )
         }
         throw OpenResponsesLanguageModelError.noResponseGenerated
     }
 
-    /// Produces empty content and raw content for the given type (used when tool execution stops the response).
-    private func emptyResponseContent<Content: Generable>(for type: Content.Type) throws -> (
-        content: Content, rawContent: GeneratedContent
-    ) {
-        if type == String.self {
-            return ("" as! Content, GeneratedContent(""))
-        }
-        let raw = GeneratedContent(properties: [:])
-        return (try type.init(raw), raw)
-    }
 }
 
 // MARK: - API Request / Response
@@ -800,18 +912,41 @@ private enum OpenResponsesAPI {
                     )
                     if !t.isEmpty { body["instructions"] = .string(t) }
                 }
-            case .assistant:
-                break
+            case .assistant(let id):
+                let text = msg.assistantText
+                if !text.isEmpty {
+                    // `AssistantMessageItemParam` also takes string content without `id` and `status`,
+                    // but OpenRouter requires both on assistant messages and shows `output_text` parts.
+                    input.append(
+                        .object([
+                            "type": .string("message"),
+                            "role": .string("assistant"),
+                            "id": .string(id),
+                            "status": .string("completed"),
+                            "content": .array([
+                                .object([
+                                    "type": .string("output_text"),
+                                    "text": .string(text),
+                                    "annotations": .array([]),
+                                ])
+                            ]),
+                        ])
+                    )
+                }
             }
         }
         body["input"] = .array(input)
 
         if let tools {
             body["tools"] = .array(tools.map { $0.jsonValue })
+            // Sent only with tools. A custom `toolChoice` or `extraBody` overrides it below.
+            if let toolCallingMode = options.toolCallingMode {
+                body["tool_choice"] = .string(toolCallingMode.kind.openAIToolChoice)
+            }
         }
 
         if type != String.self {
-            let schemaValue = try schema.toJSONValueForOpenResponsesStrictMode()
+            let schemaValue = try schema.strictModeJSONValue()
             body["text"] = .object([
                 "format": .object([
                     "type": .string("json_schema"),
@@ -883,6 +1018,41 @@ private enum OpenResponsesAPI {
     }
 }
 
+// MARK: - Deprecated Tool Choices
+
+/// Creates the deprecated cases of the Open Responses tool choice for its decoder.
+///
+/// Swift warns wherever code creates a deprecated enum case,
+/// except in a deprecated declaration.
+/// The decoder must still create these cases,
+/// so it calls a deprecated witness through this protocol's requirement,
+/// which Swift doesn't report.
+private protocol OpenResponsesDeprecatedToolChoices {
+    /// Returns the deprecated case for a string value, if there is one.
+    static func deprecatedCase(_ value: String) -> Self?
+}
+
+extension OpenResponsesDeprecatedToolChoices {
+    /// Returns the deprecated case for a string value, if there is one,
+    /// without a deprecation warning.
+    static func decodedDeprecatedCase(_ value: String) -> Self? {
+        deprecatedCase(value)
+    }
+}
+
+extension OpenResponsesLanguageModel.CustomGenerationOptions.ToolChoice: OpenResponsesDeprecatedToolChoices {
+    @available(*, deprecated)
+    fileprivate static func deprecatedCase(_ value: String) -> Self? {
+        switch value {
+        // `Self.none`, because `.none` here would mean `Optional.none`.
+        case "none": Self.none
+        case "auto": .auto
+        case "required": .required
+        default: nil
+        }
+    }
+}
+
 private func openResponsesToolChoiceJSON(_ choice: OpenResponsesLanguageModel.CustomGenerationOptions.ToolChoice)
     -> JSONValue
 {
@@ -907,7 +1077,8 @@ private struct OpenResponsesMessage: Sendable {
     enum Role: Sendable {
         case system
         case user
-        case assistant
+        /// An assistant message, with the item ID to send for it.
+        case assistant(id: String)
         case tool(id: String)
         case raw(rawContent: JSONValue)
     }
@@ -917,6 +1088,22 @@ private struct OpenResponsesMessage: Sendable {
     }
     let role: Role
     let content: Content
+
+    /// The message's content as text-only assistant content,
+    /// with an `<image>` placeholder for each image, as in tool outputs.
+    var assistantText: String {
+        switch content {
+        case .text(let text):
+            return text
+        case .blocks(let blocks):
+            return blocks.map { block in
+                switch block {
+                case .text(let text): return text
+                case .imageURL: return "<image>"
+                }
+            }.joined(separator: "\n")
+        }
+    }
 }
 
 private enum OpenResponsesBlock: Sendable {
@@ -927,7 +1114,7 @@ private enum OpenResponsesBlock: Sendable {
 extension Transcript {
     fileprivate func toOpenResponsesMessages() -> [OpenResponsesMessage] {
         var list: [OpenResponsesMessage] = []
-        for item in self {
+        for item in replayEntries {
             switch item {
             case .instructions(let inst):
                 list.append(
@@ -949,11 +1136,15 @@ extension Transcript {
             case .response(let response):
                 list.append(
                     OpenResponsesMessage(
-                        role: .assistant,
+                        role: .assistant(id: "msg_\(response.id)"),
                         content: .blocks(openResponsesConvertSegmentsToBlocks(response.segments))
                     )
                 )
             case .toolCalls(let toolCalls):
+                // The round's text goes before its calls, as a message of its own.
+                if let text = toolCalls.providerMetadata?[assistantContentMetadataKey] {
+                    list.append(OpenResponsesMessage(role: .assistant(id: "msg_\(toolCalls.id)"), content: .text(text)))
+                }
                 // Function calls are top-level input items, not assistant message content.
                 // The transcript keeps only the call ID, so the optional item ID is omitted.
                 for call in toolCalls {
@@ -1003,8 +1194,10 @@ private func openResponsesConvertSegmentsToBlocks(_ segments: [Transcript.Segmen
     }
 }
 
+/// Tool output content is a string,
+/// so an image segment becomes an `<image>` placeholder at its position.
 private func openResponsesConvertSegmentsToToolContentString(_ segments: [Transcript.Segment]) -> String {
-    segments.compactMap { seg in
+    segments.map { seg in
         switch seg {
         case .text(let t): return t.content
         case .structure(let s):
@@ -1012,7 +1205,7 @@ private func openResponsesConvertSegmentsToToolContentString(_ segments: [Transc
             case .string(let t): return t
             default: return s.content.jsonString
             }
-        case .image: return nil
+        case .image: return "<image>"
         }
     }.joined(separator: "\n")
 }
@@ -1171,6 +1364,21 @@ private struct OpenResponsesToolInvocationResult: Sendable {
     let output: Transcript.ToolOutput
 }
 
+private func openResponsesMessages(
+    from transcript: Transcript,
+    replacing currentRoundEntries: [Transcript.Entry],
+    with continuation: [OpenResponsesMessage],
+    hasDynamicProfile: Bool
+) -> [OpenResponsesMessage] {
+    toolContinuationMessages(
+        from: transcript,
+        replacing: currentRoundEntries,
+        with: continuation,
+        hasDynamicProfile: hasDynamicProfile,
+        convert: { $0.toOpenResponsesMessages() }
+    )
+}
+
 private enum OpenResponsesToolResolutionOutcome: Sendable {
     case stop(calls: [Transcript.ToolCall])
     case invocations([OpenResponsesToolInvocationResult])
@@ -1178,63 +1386,31 @@ private enum OpenResponsesToolResolutionOutcome: Sendable {
 
 private func resolveToolCalls(
     _ toolCalls: [OpenResponsesToolCall],
-    tools: [any Tool],
+    requestContext: LanguageModelSession.RequestContext,
+    currentRoundEntries: [Transcript.Entry],
+    providerMetadata: [String: String]? = nil,
     session: LanguageModelSession
-) async throws -> OpenResponsesToolResolutionOutcome {
-    if toolCalls.isEmpty { return .invocations([]) }
-    var byName: [String: any Tool] = [:]
-    for t in tools { if byName[t.name] == nil { byName[t.name] = t } }
+) async throws -> (calls: Transcript.ToolCalls, outcome: OpenResponsesToolResolutionOutcome) {
     var transcriptCalls: [Transcript.ToolCall] = []
     for c in toolCalls {
         let args = (c.arguments.flatMap { try? GeneratedContent(json: $0) } ?? GeneratedContent(properties: [:]))
         transcriptCalls.append(Transcript.ToolCall(id: c.id, toolName: c.name, arguments: args))
     }
-    if let d = session.toolExecutionDelegate {
-        await d.didGenerateToolCalls(transcriptCalls, in: session)
+    let callsEntry = Transcript.ToolCalls(transcriptCalls, providerMetadata: providerMetadata)
+    let entries = currentRoundEntries + [.toolCalls(callsEntry)]
+    switch try await session.resolveProfileToolCalls(
+        transcriptCalls,
+        requestContext: requestContext,
+        currentRoundEntries: entries
+    ) {
+    case .stop(let calls):
+        return (callsEntry, .stop(calls: calls))
+    case .invocations(let invocations):
+        return (
+            callsEntry,
+            .invocations(invocations.map { .init(call: $0.call, output: $0.output) })
+        )
     }
-    guard !transcriptCalls.isEmpty else { return .invocations([]) }
-    var decisions: [ToolExecutionDecision] = []
-    if let d = session.toolExecutionDelegate {
-        for call in transcriptCalls {
-            let dec = await d.toolCallDecision(for: call, in: session)
-            if case .stop = dec { return .stop(calls: transcriptCalls) }
-            decisions.append(dec)
-        }
-    } else {
-        decisions = Array(repeating: .execute, count: transcriptCalls.count)
-    }
-    var results: [OpenResponsesToolInvocationResult] = []
-    for (i, call) in transcriptCalls.enumerated() {
-        switch decisions[i] {
-        case .stop:
-            return .stop(calls: transcriptCalls)
-        case .provideOutput(let segs):
-            let out = Transcript.ToolOutput(id: call.id, toolName: call.toolName, segments: segs)
-            if let d = session.toolExecutionDelegate { await d.didExecuteToolCall(call, output: out, in: session) }
-            results.append(OpenResponsesToolInvocationResult(call: call, output: out))
-        case .execute:
-            guard let tool = byName[call.toolName] else {
-                let out = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: call.toolName,
-                    segments: [.text(.init(content: "Tool not found: \(call.toolName)"))]
-                )
-                if let d = session.toolExecutionDelegate { await d.didExecuteToolCall(call, output: out, in: session) }
-                results.append(OpenResponsesToolInvocationResult(call: call, output: out))
-                continue
-            }
-            do {
-                let segs = try await tool.makeOutputSegments(from: call.arguments)
-                let out = Transcript.ToolOutput(id: call.id, toolName: tool.name, segments: segs)
-                if let d = session.toolExecutionDelegate { await d.didExecuteToolCall(call, output: out, in: session) }
-                results.append(OpenResponsesToolInvocationResult(call: call, output: out))
-            } catch {
-                if let d = session.toolExecutionDelegate { await d.didFailToolCall(call, error: error, in: session) }
-                throw LanguageModelSession.ToolCallError(tool: tool, underlyingError: error)
-            }
-        }
-    }
-    return .invocations(results)
 }
 
 // MARK: - Streaming events
@@ -1287,23 +1463,5 @@ public enum OpenResponsesLanguageModelError: LocalizedError, Sendable {
         case .noResponseGenerated: return "No response was generated by the model"
         case .streamFailed(let code, let message): return streamFailureDescription(code: code, message: message)
         }
-    }
-}
-
-// MARK: - Schema for structured output
-
-private extension GenerationSchema {
-    func toJSONValueForOpenResponsesStrictMode() throws -> JSONValue {
-        // Open Responses providers follow OpenAI's structured outputs, which don't support `const`.
-        let jsonSchema = try inlinedJSONSchema(omitAdditionalProperties: false, constantsAsEnums: true)
-        var value = try JSONValue(jsonSchema)
-        if case .object(var obj) = value {
-            obj["additionalProperties"] = .bool(false)
-            if case .object(let props)? = obj["properties"], !props.isEmpty {
-                obj["required"] = .array(Array(props.keys).sorted().map { .string($0) })
-            }
-            value = .object(obj)
-        }
-        return value
     }
 }

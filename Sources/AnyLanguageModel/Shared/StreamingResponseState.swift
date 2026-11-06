@@ -3,8 +3,10 @@ struct StreamingResponseState<Content: Generable> {
     /// The text of the current round, which providers replay as that round's assistant message.
     var text = ""
     var entries: [Transcript.Entry] = []
+    /// The current round's usage.
     var usage = ReportedUsage()
-    private var completedUsage = LanguageModelSession.Usage.zero
+    /// The usage of the rounds before the current one.
+    private var earlierRequests = RequestsUsage()
 
     /// The property that holds the response, if the provider's response schema wraps it.
     let wrapperProperty: String?
@@ -21,10 +23,11 @@ struct StreamingResponseState<Content: Generable> {
     /// because text from separate rounds doesn't form one JSON value.
     private var earlierText = ""
 
-    var totalUsage: LanguageModelSession.Usage {
-        var total = completedUsage
-        total.add(usage.value)
-        return total
+    /// The usage of each round's request so far, the current one's last.
+    var requests: RequestsUsage {
+        var requests = earlierRequests
+        requests.add(usage.value)
+        return requests
     }
 
     /// The response text so far.
@@ -36,7 +39,7 @@ struct StreamingResponseState<Content: Generable> {
         guard
             var snapshot = LanguageModelSession.ResponseStream<Content>.Snapshot(
                 text: responseText,
-                usage: totalUsage,
+                requests: requests,
                 wrapperProperty: wrapperProperty
             )
         else { return nil }
@@ -47,30 +50,47 @@ struct StreamingResponseState<Content: Generable> {
 
     /// A stopped tool call can have no response text, including for structured generation.
     ///
-    /// Without text, the snapshot uses the first empty value that the content type accepts:
-    /// an empty object, an empty array, `null`, and then zero or `false` for scalar types.
+    /// When the text so far doesn't decode as the complete content type,
+    /// the snapshot uses the first value in ``StoppedContent`` that the content type accepts.
     /// The value must decode as the complete content type, not only its partial form,
     /// so that `collect()` accepts the snapshot.
-    func stoppedSnapshot() throws -> LanguageModelSession.ResponseStream<Content>.Snapshot {
-        if let snapshot = snapshot() { return snapshot }
-        let candidates: [GeneratedContent.Kind] = [
-            .structure(properties: [:], orderedKeys: []), .array([]), .null, .number(0), .bool(false),
-        ]
-        for kind in candidates {
-            let raw = GeneratedContent(kind: kind)
-            guard let content = try? Content(raw) else { continue }
-            return .init(
-                content: content.asPartiallyGenerated(),
-                rawContent: raw,
+    /// `providerMetadata` applies only to string content.
+    /// A type that accepts none of these values
+    /// throws ``LanguageModelSession/ToolExecutionStopped`` with the entries
+    /// and the usage of the requests so far instead.
+    func stoppedSnapshot(
+        provider: String,
+        providerMetadata: [String: String]? = nil
+    ) throws -> LanguageModelSession.ResponseStream<Content>.Snapshot {
+        if Content.self == String.self {
+            if let snapshot = snapshot(providerMetadata: providerMetadata) { return snapshot }
+        } else if var snapshot = snapshot(), (try? Content(snapshot.rawContent)) != nil {
+            // The round's text is now the response itself, so the round doesn't keep it too.
+            if let last = snapshot.transcriptEntries.indices.last,
+                case .toolCalls(var calls) = snapshot.transcriptEntries[last]
+            {
+                calls.providerMetadata = nil
+                snapshot.transcriptEntries[last] = .toolCalls(calls)
+            }
+            return snapshot
+        }
+        guard let empty = StoppedContent.empty(Content.self) else {
+            throw LanguageModelSession.ToolExecutionStopped(
+                provider: provider,
                 transcriptEntries: ArraySlice(entries),
-                usage: totalUsage
+                requests: requests
             )
         }
-        throw GeneratedContentError.typeMismatch
+        return .init(
+            content: empty.content.asPartiallyGenerated(),
+            rawContent: empty.rawContent,
+            transcriptEntries: ArraySlice(entries),
+            requests: requests
+        )
     }
 
     mutating func beginNextRound() {
-        completedUsage.add(usage.value)
+        earlierRequests.add(usage.value)
         usage = ReportedUsage()
         earlierText = responseText
         text = ""
