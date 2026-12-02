@@ -142,21 +142,20 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 var arr = try container.nestedUnkeyedContainer(forKey: key)
                 var names: [String] = []
                 while !arr.isAtEnd {
-                    do {
-                        let nested = try arr.nestedContainer(keyedBy: ToolDescriptorCodingKeys.self)
-                        let typeStr = try nested.decode(String.self, forKey: .type)
-                        guard typeStr == "function" else {
-                            throw DecodingError.dataCorruptedError(
-                                forKey: key,
-                                in: container,
-                                debugDescription: "Unsupported tool descriptor type: \(typeStr)"
-                            )
-                        }
-                        names.append(try nested.decode(String.self, forKey: .name))
-                    } catch {
-                        let name = try arr.decode(String.self)
+                    if let name = try? arr.decode(String.self) {
                         names.append(name)
+                        continue
                     }
+                    let nested = try arr.nestedContainer(keyedBy: ToolDescriptorCodingKeys.self)
+                    let typeStr = try nested.decode(String.self, forKey: .type)
+                    guard typeStr == "function" else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: key,
+                            in: container,
+                            debugDescription: "Unsupported tool descriptor type: \(typeStr)"
+                        )
+                    }
+                    names.append(try nested.decode(String.self, forKey: .name))
                 }
                 return names
             }
@@ -469,6 +468,12 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
         )
     }
 
+    private func buildHeaders() -> HTTPFields {
+        let apiKey = tokenProvider()
+        // A server that takes no key, given an empty one, is sent none.
+        return apiKey.isEmpty ? [:] : [.authorization: "Bearer \(apiKey)"]
+    }
+
     private func respond<Content>(
         within session: LanguageModelSession,
         to prompt: Prompt,
@@ -584,13 +589,13 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                             options: requestContext.options,
                             stream: true
                         )
-                        let body = try JSONEncoder().encode(params)
+                        let body = try encodeRequestBody(params)
                         let events: AsyncThrowingStream<OpenResponsesStreamEvent, any Error> =
                             transport.fetchEventStream(
                                 HTTPRequest(
                                     method: .post,
                                     url: url,
-                                    headerFields: [.authorization: "Bearer \(tokenProvider())"]
+                                    headerFields: buildHeaders()
                                 ),
                                 body: body,
                                 timeout: responseStartTimeout
@@ -664,6 +669,10 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                     )
                                 )
                             }
+                            for prompt in try await pendingPrompts(in: session) {
+                                state.entries.append(.prompt(prompt))
+                                inFlightMessages.append(openResponsesUserMessage(prompt))
+                            }
                         }
                         let metadata = responseContentMetadata(state.responseText, roundText: "")
                         if let snapshot = state.snapshot(providerMetadata: metadata) { continuation.yield(snapshot) }
@@ -703,6 +712,8 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
 
         let toolRounds = session.toolRoundLimit(for: "Open Responses", options: options)
         while true {
+            // A transport may not stop for cancellation, so check before each request.
+            try Task.checkCancellation()
             let requestContext = try await session.resolvedRequestContext(
                 including: session.usesDynamicProfile ? entries : [],
                 options: options
@@ -744,9 +755,9 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                 options: requestContext.options,
                 stream: false
             )
-            let body = try JSONEncoder().encode(params)
+            let body = try encodeRequestBody(params)
             let resp: OpenResponsesAPI.Response = try await transport.fetch(
-                HTTPRequest(method: .post, url: url, headerFields: [.authorization: "Bearer \(tokenProvider())"]),
+                HTTPRequest(method: .post, url: url, headerFields: buildHeaders()),
                 body: body
             )
 
@@ -794,6 +805,10 @@ public struct OpenResponsesLanguageModel: LanguageModel, ProfileRequestIdentifie
                                     content: .text(openResponsesConvertSegmentsToToolContentString(inv.output.segments))
                                 )
                             )
+                        }
+                        for prompt in try await pendingPrompts(in: session) {
+                            entries.append(.prompt(prompt))
+                            inFlightMessages.append(openResponsesUserMessage(prompt))
                         }
                         if type == String.self { earlierText += roundText }
                         continue
@@ -870,34 +885,11 @@ private enum OpenResponsesAPI {
                     ])
                 )
             case .tool(let id):
-                var contentBlocks: [JSONValue]
-                switch msg.content {
-                case .text(let t):
-                    contentBlocks = [.object(["type": .string("input_text"), "text": .string(t)])]
-                case .blocks(let blocks):
-                    contentBlocks = blocks.map { b in
-                        switch b {
-                        case .text(let t): return .object(["type": .string("input_text"), "text": .string(t)])
-                        case .imageURL(let url):
-                            return .object(["type": .string("input_image"), "image_url": .string(url)])
-                        }
-                    }
-                }
-                let outputString: String
-                if contentBlocks.count > 1 {
-                    let data = try JSONEncoder().encode(JSONValue.array(contentBlocks))
-                    outputString = String(data: data, encoding: .utf8) ?? "[]"
-                } else if let first = contentBlocks.first {
-                    let data = try JSONEncoder().encode(first)
-                    outputString = String(data: data, encoding: .utf8) ?? "{}"
-                } else {
-                    outputString = "{}"
-                }
                 input.append(
                     .object([
                         "type": .string("function_call_output"),
                         "call_id": .string(id),
-                        "output": .string(outputString),
+                        "output": .string(msg.text),
                     ])
                 )
             case .raw(rawContent: let raw):
@@ -913,7 +905,7 @@ private enum OpenResponsesAPI {
                     if !t.isEmpty { body["instructions"] = .string(t) }
                 }
             case .assistant(let id):
-                let text = msg.assistantText
+                let text = msg.text
                 if !text.isEmpty {
                     // `AssistantMessageItemParam` also takes string content without `id` and `status`,
                     // but OpenRouter requires both on assistant messages and shows `output_text` parts.
@@ -1089,9 +1081,9 @@ private struct OpenResponsesMessage: Sendable {
     let role: Role
     let content: Content
 
-    /// The message's content as text-only assistant content,
-    /// with an `<image>` placeholder for each image, as in tool outputs.
-    var assistantText: String {
+    /// The message's content as text, with an `<image>` placeholder for each image,
+    /// for assistant messages and tool outputs, which take only text.
+    var text: String {
         switch content {
         case .text(let text):
             return text
@@ -1111,6 +1103,12 @@ private enum OpenResponsesBlock: Sendable {
     case imageURL(String)
 }
 
+/// A prompt as an Open Responses server is sent it: in a transcript's history, and added to a
+/// response in progress (`pendingPrompts`), in the same form.
+private func openResponsesUserMessage(_ prompt: Transcript.Prompt) -> OpenResponsesMessage {
+    OpenResponsesMessage(role: .user, content: .blocks(openResponsesConvertSegmentsToBlocks(prompt.segments)))
+}
+
 extension Transcript {
     fileprivate func toOpenResponsesMessages() -> [OpenResponsesMessage] {
         var list: [OpenResponsesMessage] = []
@@ -1124,12 +1122,7 @@ extension Transcript {
                     )
                 )
             case .prompt(let prompt):
-                list.append(
-                    OpenResponsesMessage(
-                        role: .user,
-                        content: .blocks(openResponsesConvertSegmentsToBlocks(prompt.segments))
-                    )
-                )
+                list.append(openResponsesUserMessage(prompt))
             case .reasoning:
                 // Keep display history in the transcript without sending unsupported replay state.
                 continue

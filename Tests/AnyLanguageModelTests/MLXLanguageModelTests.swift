@@ -61,6 +61,41 @@ import Testing
             #expect(model.isAvailable == true)
         }
 
+        /// A cancelled request throws, and no response goes into the transcript.
+        @Test func cancellationBeforeGenerationThrows() async throws {
+            let session = LanguageModelSession(model: model)
+            let task = Task {
+                try await session.respond(to: "Say hello", options: boundedOptions)
+            }
+            task.cancel()
+            await #expect(throws: CancellationError.self) { try await task.value }
+            #expect(
+                !session.transcript.contains { entry in
+                    if case .response = entry { true } else { false }
+                }
+            )
+        }
+
+        @Test func cancellationDuringGenerationThrows() async throws {
+            let session = LanguageModelSession(model: model)
+            // Load the model first, so that the cancellation comes during generation.
+            _ = try await LanguageModelSession(model: model).respond(to: "Say hello", options: boundedOptions)
+            let task = Task {
+                try await session.respond(
+                    to: "Count from 1 to 1000, one number per line.",
+                    options: GenerationOptions(maximumResponseTokens: 4000)
+                )
+            }
+            try await Task.sleep(for: .milliseconds(500))
+            task.cancel()
+            await #expect(throws: CancellationError.self) { try await task.value }
+            #expect(
+                !session.transcript.contains { entry in
+                    if case .response = entry { true } else { false }
+                }
+            )
+        }
+
         @Test func basicResponse() async throws {
             let session = LanguageModelSession(model: model)
 
@@ -342,6 +377,27 @@ import Testing
             )
             attachResponse(response)
             #expect(!response.content.isEmpty)
+        }
+
+        @Test(arguments: [false, true])
+        func toolRoundsKeepOneEntry(_ streaming: Bool) async throws {
+            // Smaller models stop after the first tool round.
+            try await expectOneEntryForEachToolRound(
+                model: MLXLanguageModel(modelId: "mlx-community/Qwen3-4B-4bit"),
+                streaming: streaming,
+                prompt: "Open the front door. /no_think",
+                options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 512)
+            )
+        }
+
+        @Test(arguments: [false, true])
+        func stoppedToolRoundKeepsItsEntry(_ streaming: Bool) async throws {
+            try await expectStoppedToolRoundKeepsItsEntry(
+                model: MLXLanguageModel(modelId: "mlx-community/Qwen3-4B-4bit"),
+                streaming: streaming,
+                prompt: "Open the front door. /no_think",
+                options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 512)
+            )
         }
 
         @Test func withTools() async throws {

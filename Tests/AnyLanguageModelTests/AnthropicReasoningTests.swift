@@ -55,30 +55,105 @@ import Testing
         }
 
         @Test(arguments: [false, true])
-        func thinkingAndCompletedToolPersistForProviderToolFlow(streaming: Bool) async throws {
+        func thinkingAndToolRoundTextReplayInOrder(streaming: Bool) async throws {
             ReasoningURLProtocol.reset()
             let session = LanguageModelSession(model: model(), tools: [WeatherTool()])
             let result: LanguageModelSession.Response<String>
             if streaming {
-                ReasoningURLProtocol.enqueue(eventStream: events(tool: true))
+                ReasoningURLProtocol.enqueue(eventStream: events(tool: true, withToolText: true))
                 ReasoningURLProtocol.enqueue(eventStream: events())
                 result = try await session.streamResponse(to: "Weather").collect()
             } else {
-                ReasoningURLProtocol.enqueue(json: response(tool: true))
+                ReasoningURLProtocol.enqueue(json: response(tool: true, withToolText: true))
                 ReasoningURLProtocol.enqueue(json: response())
                 result = try await session.respond(to: "Weather")
             }
-            #expect(result.content == "Answer")
+            #expect(result.content == "Checking.Answer")
             #expect(result.transcriptEntries.count == 4)
             #expect(Set(result.transcriptEntries.map(\.id)).count == result.transcriptEntries.count)
             try #require(ReasoningURLProtocol.recordedBodies.count == 2)
             let body = String(decoding: ReasoningURLProtocol.recordedBodies[1], as: UTF8.self)
             #expect(body.contains("opaque-signature"))
             #expect(body.contains("tool_result"))
+
+            let restored = try JSONDecoder().decode(Transcript.self, from: JSONEncoder().encode(session.transcript))
+            ReasoningURLProtocol.enqueue(json: response())
+            _ = try await LanguageModelSession(model: model(), transcript: restored).respond(to: "Again")
+            let request = try #require(ReasoningURLProtocol.recordedBodies.last)
+            let json = try #require(try JSONSerialization.jsonObject(with: request) as? [String: Any])
+            let messages = try #require(json["messages"] as? [[String: Any]])
+            try #require(messages.count == 5)
+            #expect(
+                messages.compactMap { $0["role"] as? String } == ["user", "assistant", "user", "assistant", "user"]
+            )
+            let beforeTool = try #require(messages[1]["content"] as? [[String: Any]])
+            #expect(beforeTool.compactMap { $0["type"] as? String } == ["thinking", "text", "tool_use"])
+            #expect(beforeTool.first?["signature"] as? String == "opaque-signature")
+            #expect(beforeTool.compactMap { $0["text"] as? String } == ["Checking."])
+            let outputs = try #require(messages[2]["content"] as? [[String: Any]])
+            #expect(outputs.first?["type"] as? String == "tool_result")
+            #expect(outputs.first?["tool_use_id"] as? String == "call")
+            let afterTool = try #require(messages[3]["content"] as? [[String: Any]])
+            #expect(afterTool.compactMap { $0["text"] as? String } == ["Answer"])
         }
 
         enum LimitedToolFlow: CaseIterable {
             case streaming, profileStreaming, profileResponse
+        }
+
+        /// Hands over one message, once.
+        private final class SteeringDelegate: ToolExecutionDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var pending = [AnyLanguageModel.Prompt("Skip the umbrella advice.")]
+
+            func pendingMessages(in session: LanguageModelSession) async -> [AnyLanguageModel.Prompt] {
+                lock.withLock {
+                    defer { pending = [] }
+                    return pending
+                }
+            }
+        }
+
+        @Test(arguments: [false, true])
+        func pendingMessagesJoinTheResponseAfterTheToolRound(streaming: Bool) async throws {
+            ReasoningURLProtocol.reset()
+            if streaming {
+                ReasoningURLProtocol.enqueue(eventStream: events(tool: true))
+                ReasoningURLProtocol.enqueue(eventStream: events())
+                ReasoningURLProtocol.enqueue(eventStream: events())
+            } else {
+                ReasoningURLProtocol.enqueue(json: response(tool: true))
+                ReasoningURLProtocol.enqueue(json: response())
+                ReasoningURLProtocol.enqueue(json: response())
+            }
+            let session = LanguageModelSession(model: model(), tools: [WeatherTool()])
+            session.toolExecutionDelegate = SteeringDelegate()
+            if streaming {
+                _ = try await session.streamResponse(to: "Weather").collect()
+                _ = try await session.streamResponse(to: "And tomorrow?").collect()
+            } else {
+                _ = try await session.respond(to: "Weather")
+                _ = try await session.respond(to: "And tomorrow?")
+            }
+
+            let bodies = ReasoningURLProtocol.recordedBodies
+            try #require(bodies.count == 3)
+            func messages(_ body: Data) throws -> [[String: Any]] {
+                let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+                return try #require(json["messages"] as? [[String: Any]])
+            }
+            // After the round's tool results, the message, as its own user message.
+            let inFlight = try messages(bodies[1])
+            let note = try #require(inFlight.last)
+            #expect(note["role"] as? String == "user")
+            #expect(String(describing: note["content"] ?? "").contains("Skip the umbrella advice."))
+            #expect(String(describing: inFlight[inFlight.count - 2]["content"] ?? "").contains("tool_result"))
+            // The next turn replays it from the transcript as it was sent.
+            let replayed = try messages(bodies[2])
+            let replayedNote = try #require(
+                replayed.first { String(describing: $0["content"] ?? "").contains("Skip the umbrella advice.") }
+            )
+            #expect(NSDictionary(dictionary: note).isEqual(to: replayedNote))
         }
 
         /// The round past the limit didn't run, so its reasoning isn't carried with the rounds that did.
@@ -300,17 +375,101 @@ import Testing
             #expect(Array(session.transcript.prefix(transcript.count)) == Array(transcript))
         }
 
-        private func response(tool: Bool = false) -> String {
+        /// llama-server signs thinking with an empty signature,
+        /// which the next turn sends back as it came.
+        @Test(arguments: [false, true])
+        func emptySignatureFromCompatibleServerReplays(streaming: Bool) async throws {
+            ReasoningURLProtocol.reset()
+            let session = LanguageModelSession(model: model())
+            let result: LanguageModelSession.Response<String>
+            if streaming {
+                ReasoningURLProtocol.enqueue(eventStream: llamaServerEvents)
+                result = try await session.streamResponse(to: "Reply with only: OK").collect()
+            } else {
+                ReasoningURLProtocol.enqueue(json: llamaServerResponse)
+                result = try await session.respond(to: "Reply with only: OK")
+            }
+            #expect(result.content == "OK")
+            guard case .reasoning(let reasoning)? = result.transcriptEntries.first else {
+                Issue.record("Missing reasoning")
+                return
+            }
+            #expect(reasoning.signature == Data())
+
+            ReasoningURLProtocol.enqueue(json: llamaServerResponse)
+            _ = try await session.respond(to: "Again")
+            let body = try #require(ReasoningURLProtocol.recordedBodies.last)
+            let json = try JSONSerialization.jsonObject(with: body) as! [String: Any]
+            let messages = json["messages"] as! [[String: Any]]
+            let assistant = try #require(messages.first { $0["role"] as? String == "assistant" })
+            let content = assistant["content"] as! [[String: Any]]
+            #expect(content.map { $0["type"] as! String } == ["thinking", "text"])
+            #expect(content[0]["thinking"] as? String == "Okay, the")
+            #expect(content[0]["signature"] as? String == "")
+        }
+
+        /// A streamed thinking block that starts with an empty signature
+        /// and gets no `signature_delta` isn't signed,
+        /// so the next turn can't replay it.
+        @Test func unsignedStreamedThinkingStillRejectsReplay() async throws {
+            ReasoningURLProtocol.reset()
+            let session = LanguageModelSession(model: model())
+            ReasoningURLProtocol.enqueue(eventStream: [
+                #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Consider"}}"#,
+                #"{"type":"content_block_stop","index":0}"#,
+                #"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+                #"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Answer"}}"#,
+                #"{"type":"content_block_stop","index":1}"#,
+                #"{"type":"message_stop"}"#,
+            ])
+            let result = try await session.streamResponse(to: "Question").collect()
+            #expect(result.content == "Answer")
+            guard case .reasoning(let reasoning)? = result.transcriptEntries.first else {
+                Issue.record("Missing reasoning")
+                return
+            }
+            #expect(reasoning.signature == nil)
+
+            await #expect(throws: Transcript.ReasoningReplayError.invalidSignature) {
+                _ = try await session.respond(to: "Again")
+            }
+            #expect(ReasoningURLProtocol.recordedBodies.count == 1)
+        }
+
+        // A response and a stream from llama-server b12359 (v1.0.0) with Qwen3-4B,
+        // with the thinking shortened.
+        private let llamaServerResponse = #"""
+            {"id":"chatcmpl-NTzv3MW8LgRxy2JDHpt3esJsEdBtjyj2","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"Okay, the","signature":""},{"type":"text","text":"OK"}],"model":"ggml-org/Qwen3-4B-GGUF:Q4_K_M","stop_reason":"end_turn","stop_sequence":null,"usage":{"cache_read_input_tokens":3,"input_tokens":10,"output_tokens":134}}
+            """#
+
+        private let llamaServerEvents = [
+            #"{"type":"message_start","message":{"id":"chatcmpl-5SyhO0eY2Xg3jCcNPs3I7IJ3WAqvv1Jd","type":"message","role":"assistant","content":[],"model":"ggml-org/Qwen3-4B-GGUF:Q4_K_M","stop_reason":null,"stop_sequence":null,"usage":{"cache_read_input_tokens":12,"input_tokens":1,"output_tokens":0}}}"#,
+            #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Okay"}}"#,
+            #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":","}}"#,
+            #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" the"}}"#,
+            #"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            #"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"OK"}}"#,
+            #"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}"#,
+            #"{"type":"content_block_stop","index":0}"#,
+            #"{"type":"content_block_stop","index":1}"#,
+            #"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":134}}"#,
+            #"{"type":"message_stop"}"#,
+        ]
+
+        private func response(tool: Bool = false, withToolText: Bool = false) -> String {
             let last =
                 tool
                 ? #"{"type":"tool_use","id":"call","name":"getWeather","input":{"city":"Paris"}}"#
                 : #"{"type":"text","text":"Answer"}"#
             return
                 #"{"id":"msg","type":"message","role":"assistant","model":"fixture","content":[{"type":"thinking","thinking":"Consider","signature":"opaque-signature"},"#
+                + (withToolText ? #"{"type":"text","text":"Checking."},"# : "")
                 + last + #"],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}"#
         }
 
-        private func events(tool: Bool = false) -> [String] {
+        private func events(tool: Bool = false, withToolText: Bool = false) -> [String] {
             var result = [
                 #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
                 #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Consider"}}"#,
@@ -318,8 +477,17 @@ import Testing
                 #"{"type":"content_block_stop","index":0}"#,
             ]
             if tool {
+                if withToolText {
+                    result.append(
+                        #"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#
+                    )
+                    result.append(
+                        #"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking."}}"#
+                    )
+                    result.append(#"{"type":"content_block_stop","index":1}"#)
+                }
                 result.append(
-                    #"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"getWeather","input":{"city":"Paris"}}}"#
+                    #"{"type":"content_block_start","index":\#(withToolText ? 2 : 1),"content_block":{"type":"tool_use","id":"call","name":"getWeather","input":{"city":"Paris"}}}"#
                 )
             } else {
                 result.append(#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#)

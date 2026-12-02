@@ -3,30 +3,177 @@ import Foundation
     import JSONSchema
     import LlamaSwift
 
-    /// Global storage for the current log level threshold.
-    /// This is needed because the C callback can't capture Swift context.
-    /// Access is synchronized by llama.cpp's internal logging mechanism.
-    nonisolated(unsafe) private var currentLogLevel: LlamaLanguageModel.LogLevel = .warn
+    /// The state that llama.cpp keeps for the whole process.
+    enum LlamaRuntime {
+        /// The minimum level of the messages that the log callback writes,
+        /// which ``LlamaLanguageModel/logLevel`` changes.
+        ///
+        /// A C callback can't capture Swift context,
+        /// so the callback reads this value.
+        static let logLevel = Locked(LlamaLanguageModel.LogLevel.warn)
 
-    /// Custom log callback that filters messages based on the current log level.
+        /// A llama.cpp logger that the log callback serves.
+        ///
+        /// Each logger passes its own value as the callback's user data,
+        /// so that a continuation follows a message from the same logger.
+        enum Logger: Int, CaseIterable {
+            /// The logger of llama.cpp and ggml.
+            case llama = 1
+            /// The logger of the multimodal projector.
+            case projector = 2
+
+            /// The user data that this logger passes to the callback.
+            var userData: UnsafeMutableRawPointer? {
+                UnsafeMutableRawPointer(bitPattern: rawValue)
+            }
+
+            /// The logger that passed `userData`.
+            init(userData: UnsafeMutableRawPointer?) {
+                self = Logger(rawValue: Int(bitPattern: userData)) ?? .llama
+            }
+
+            /// The bit for this logger in a thread's continuation state.
+            fileprivate var bit: Int { 1 << rawValue }
+        }
+
+        /// The key of a thread-local value with one bit for each logger,
+        /// set if the callback wrote that logger's last message on the thread
+        /// that wasn't a continuation.
+        ///
+        /// llama.cpp writes a message and its continuations from one thread,
+        /// and messages from other threads and the other logger
+        /// can come in between.
+        private static let continuationKey: pthread_key_t = {
+            var key = pthread_key_t()
+            precondition(pthread_key_create(&key, nil) == 0, "Failed to create a thread-local key.")
+            return key
+        }()
+
+        /// Returns whether the callback writes a message,
+        /// and records the decision for the message's continuations
+        /// on the current thread.
+        ///
+        /// A continuation has no level of its own,
+        /// so it follows the decision for the last message
+        /// from the same logger on the same thread,
+        /// even if the level changed after that message.
+        /// At ``LlamaLanguageModel/LogLevel/none``, no message is written.
+        static func shouldWrite(
+            level: ggml_log_level,
+            logger: Logger,
+            minimum: LlamaLanguageModel.LogLevel
+        ) -> Bool {
+            var state = Int(bitPattern: pthread_getspecific(continuationKey))
+            let writes: Bool
+            if level == GGML_LOG_LEVEL_CONT {
+                writes = state & logger.bit != 0
+            } else {
+                writes = minimum != .none && level.rawValue >= minimum.ggmlLevel.rawValue
+                state = writes ? state | logger.bit : state & ~logger.bit
+                pthread_setspecific(continuationKey, UnsafeRawPointer(bitPattern: state))
+            }
+            return writes && minimum != .none
+        }
+
+        /// Installs the log callback and initializes the llama.cpp backend, once.
+        ///
+        /// This is the only place that sets a llama.cpp logger.
+        /// `llama.h` says that the logger state is global
+        /// and that its functions aren't thread-safe,
+        /// and llama.cpp reads the callback on every message
+        /// without synchronization.
+        /// So the callback is installed before any other llama.cpp call
+        /// and never replaced.
+        /// The projector has its own logger,
+        /// so the callback is installed there too.
+        static let initialized: Void = {
+            llama_log_set(llamaLogCallback, Logger.llama.userData)
+            mtmd_helper_log_set(llamaLogCallback, Logger.projector.userData)
+            llama_backend_init()
+        }()
+    }
+
+    /// Writes llama.cpp messages at or above ``LlamaLanguageModel/logLevel`` to standard error.
+    ///
+    /// Besides the write, each message costs one lock and unlock to read the level,
+    /// and one or two reads or writes of a thread-local value.
     private func llamaLogCallback(
         level: ggml_log_level,
         text: UnsafePointer<CChar>?,
         userData: UnsafeMutableRawPointer?
     ) {
-        guard level.rawValue >= currentLogLevel.ggmlLevel.rawValue else { return }
-        if let text = text {
-            fputs(String(cString: text), stderr)
+        #if DEBUG
+            LlamaTestHooks.onLog.withLock { $0 }?()
+        #endif
+        let minimum = LlamaRuntime.logLevel.withLock { $0 }
+        let logger = LlamaRuntime.Logger(userData: userData)
+        guard LlamaRuntime.shouldWrite(level: level, logger: logger, minimum: minimum), let text else {
+            return
         }
+        fputs(String(cString: text), stderr)
     }
 
     /// A language model that runs llama.cpp models locally.
     ///
     /// Use this model to generate text using GGUF models running directly with llama.cpp.
+    /// Load a model from a file path, or from the Hugging Face Hub
+    /// with the same model ID syntax as llama.cpp's `-hf` option:
     ///
     /// ```swift
     /// let model = LlamaLanguageModel(modelPath: "/path/to/model.gguf")
+    /// let hubModel = LlamaLanguageModel(modelId: "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M")
     /// ```
+    ///
+    /// llama.cpp's Metal backend stops a process with an assertion
+    /// if the process exits while a model has layers on the GPU.
+    /// So the model registers an exit handler when a load ends,
+    /// which stops new loads and generations,
+    /// waits up to three seconds for running work,
+    /// and then frees every loaded model.
+    /// After the handler starts, requests throw
+    /// ``LanguageModelSession/GenerationError/assetsUnavailable(_:)``.
+    /// The handler can't help in these cases:
+    ///
+    /// - An exit during the first load.
+    /// - An exit from inside a load, a generation, or the release of a model,
+    ///   such as from a llama.cpp callback.
+    ///   An exit from a llama.cpp callback on a thread
+    ///   that runs no task and releases no model,
+    ///   such as a thread that llama.cpp or another library owns,
+    ///   makes the handler wait the full three seconds and then free nothing.
+    /// - Work that is still running after three seconds.
+    /// - An exit that runs no exit handlers, such as `_exit` or a crash.
+    ///
+    /// If freeing the models takes more than ten seconds,
+    /// the handler aborts the process, so that the exit can't hang.
+    /// A crash report shows `abortAfterExitCleanupTimeout()` in its backtrace,
+    /// which first tries to write one line to standard error.
+    /// If the cleanup ends just after the limit,
+    /// the cleanup's thread can abort first, without the line,
+    /// and the backtrace shows `abortAfterLateExitCleanup()`.
+    ///
+    /// No method unloads a model that something still references.
+    /// To be certain that no model is loaded when the process exits,
+    /// wait until every request returns and every response stream ends,
+    /// start no new requests,
+    /// and then release every reference to the model, including its sessions.
+    /// A response stream's generation can keep the model for a short time
+    /// after the stream ends, until the generation stops at its next token.
+    /// A `prewarm` keeps the model until its download and load end,
+    /// and you can't wait for it directly.
+    /// A request that you await after a `prewarm` waits for that load,
+    /// but the `prewarm` can keep the model for a short time after the request returns.
+    ///
+    /// To be certain that the assertion can't happen,
+    /// set the environment variable `GGML_METAL_NO_RESIDENCY` to any value
+    /// before the first model loads,
+    /// in the process's environment or with `setenv` before the first request or `prewarm`,
+    /// because the model starts the llama.cpp backend at the first load.
+    /// llama.cpp's Metal backend then doesn't use residency sets,
+    /// so a process exits normally even with a model loaded on the GPU.
+    /// The cost is that the system can reclaim a model's GPU memory
+    /// while the GPU is idle, and the next request waits for it again.
+    /// This package doesn't set the variable.
     public final class LlamaLanguageModel: LanguageModel, @unchecked Sendable {
         /// The reason the model is unavailable.
         /// This model is always available.
@@ -201,7 +348,43 @@ import Foundation
         }
 
         /// The path to the GGUF model file.
-        public let modelPath: String
+        ///
+        /// For a model created with ``init(modelPath:gpuLayers:mmprojPath:)``,
+        /// this is the given path.
+        /// For a model loaded from the Hugging Face Hub,
+        /// this is an empty string until the model's files are resolved,
+        /// and then the path of the model file in the cache's snapshot directory,
+        /// the same value as ``localModelPath``.
+        @available(
+            *,
+            deprecated,
+            message: "Use localModelPath, which is nil for a Hub model until its files are resolved."
+        )
+        public var modelPath: String {
+            localModelPath ?? ""
+        }
+
+        /// The local path of the GGUF model file, if it is known.
+        ///
+        /// For a model created with ``init(modelPath:gpuLayers:mmprojPath:)``,
+        /// this is the given path.
+        /// For a model loaded from the Hugging Face Hub,
+        /// this is `nil` until the model's files are resolved
+        /// on the first request or ``prewarm(for:promptPrefix:)``,
+        /// and then the path of the model file in the cache's snapshot directory.
+        /// For a split model, this is the path of the first part.
+        public var localModelPath: String? {
+            if let hubSource {
+                return hubSource.resolvedFiles?.modelPath
+            }
+            return givenModelPath
+        }
+
+        /// The model path passed to ``init(modelPath:gpuLayers:mmprojPath:)``.
+        private let givenModelPath: String
+
+        /// The Hugging Face model to download, or `nil` for a model loaded from a file path.
+        let hubSource: LlamaHubModelSource?
 
         /// The number of model layers to offload to the GPU.
         ///
@@ -211,7 +394,19 @@ import Foundation
         /// The path to the multimodal projector GGUF file, when the model has one.
         ///
         /// Prompts may include image segments only when a projector is loaded.
-        public let mmprojPath: String?
+        /// For a model loaded from the Hugging Face Hub,
+        /// this is `nil` until the model's files are resolved,
+        /// and then the projector's path in the cache's snapshot directory,
+        /// or `nil` if no projector was selected.
+        public var mmprojPath: String? {
+            if let hubSource {
+                return hubSource.resolvedFiles?.mmprojPath
+            }
+            return givenMMProjPath
+        }
+
+        /// The projector path passed to ``init(modelPath:gpuLayers:mmprojPath:)``.
+        private let givenMMProjPath: String?
 
         /// The default GPU layer count for the current platform.
         ///
@@ -234,11 +429,19 @@ import Foundation
         ///
         /// This is a global setting that affects all `LlamaLanguageModel` instances
         /// since llama.cpp uses a single global log callback.
-        public nonisolated(unsafe) static var logLevel: LogLevel = .warn {
-            didSet {
-                currentLogLevel = logLevel
-                llama_log_set(llamaLogCallback, nil)
-            }
+        /// The model installs its callback once, before its first call to llama.cpp,
+        /// and setting this property changes only the level that the callback reads,
+        /// so you can set it at any time, from any thread.
+        /// The default is ``LogLevel/warn``.
+        ///
+        /// Another library in the process that uses llama.cpp,
+        /// such as `LlamaEmbeddingModel` in AnyEmbeddingModel,
+        /// can install its own callback.
+        /// The callback that was installed last decides which messages appear,
+        /// and this setting has no effect on it.
+        public static var logLevel: LogLevel {
+            get { LlamaRuntime.logLevel.withLock { $0 } }
+            set { LlamaRuntime.logLevel.withLock { $0 = newValue } }
         }
 
         /// Resolved, non-optional defaults for llama.cpp runtime parameters.
@@ -352,7 +555,7 @@ import Foundation
         }
 
         /// The loaded model instance
-        private var model: OpaquePointer?
+        private(set) var model: OpaquePointer?
 
         /// The model's vocabulary
         private var vocab: OpaquePointer?
@@ -379,9 +582,28 @@ import Foundation
         /// Whether the model is currently loaded. Protected by `modelLoadLock`.
         private var isModelLoaded: Bool = false
 
+        /// The session that a cached context belongs to.
+        ///
+        /// A new session can get the address of a session that was freed,
+        /// so a session's `ObjectIdentifier` doesn't identify it after it's freed.
+        /// This holds the session weakly,
+        /// so that a context left by a freed session belongs to no session.
+        struct SessionContextOwner {
+            private weak var session: LanguageModelSession?
+
+            init(_ session: LanguageModelSession) {
+                self.session = session
+            }
+
+            /// Whether `session` is the live session that the context belongs to.
+            func isOwner(_ session: LanguageModelSession) -> Bool {
+                self.session === session
+            }
+        }
+
         /// A context kept alive for one session so exchanges reuse its state.
         private struct CachedSessionContext {
-            let sessionID: ObjectIdentifier
+            let owner: SessionContextOwner
             let context: OpaquePointer
             var tokens: [llama_token]
             let contextSize: UInt32
@@ -397,7 +619,13 @@ import Foundation
         /// frees a context that is still decoding: it runs on a transient context
         /// instead and leaves the cache untouched.
         private let sessionContextLock = NSLock()
-        private var cachedSessionContext: CachedSessionContext?
+        private var cachedSessionContext: CachedSessionContext? {
+            // The exit handler frees the cached context through the resources.
+            didSet { resources?.setCachedContext(cachedSessionContext?.context) }
+        }
+
+        /// The loaded model's resources, which the exit handler can free.
+        private var resources: LlamaModelResources?
 
         /// The number of prompt tokens reused from the cached context by the most
         /// recent chat generation.
@@ -412,21 +640,30 @@ import Foundation
         /// model. The next chat generation prefills its full prompt again. Call this
         /// under memory pressure or when a session is discarded. If a generation is
         /// running on the cached context, it is freed as soon as that generation ends.
+        ///
+        /// After the exit handler starts, this method does nothing,
+        /// because the handler frees the cached context.
         public func clearCachedContext() {
-            discardCachedSessionContext()
+            // After the exit handler starts, the context may be freed already.
+            try? LlamaLifecycle.shared.perform { discardCachedSessionContext() }
         }
 
         private func discardCachedSessionContext() {
-            sessionContextLock.lock()
-            defer { sessionContextLock.unlock() }
-            guard var cached = cachedSessionContext else { return }
-            if cached.isCheckedOut {
-                cached.discardWhenReleased = true
-                cachedSessionContext = cached
-                return
+            let unused: OpaquePointer? = sessionContextLock.withLock {
+                guard var cached = cachedSessionContext else { return nil }
+                if cached.isCheckedOut {
+                    cached.discardWhenReleased = true
+                    cachedSessionContext = cached
+                    return nil
+                }
+                cachedSessionContext = nil
+                return cached.context
             }
-            llama_free(cached.context)
-            cachedSessionContext = nil
+            // Free without the lock: llama.cpp logs while it frees a context,
+            // and a log callback that calls `exit` runs the exit handler on this thread.
+            if let unused {
+                llama_free(unused)
+            }
         }
 
         private func recordCachedTokens(_ tokens: [llama_token], context: OpaquePointer) {
@@ -447,19 +684,22 @@ import Foundation
         /// context is checked back in (or freed, if a discard was requested while
         /// it was busy); a transient context is freed.
         private func releaseSessionContext(_ context: OpaquePointer) {
-            sessionContextLock.lock()
-            defer { sessionContextLock.unlock() }
-            if var cached = cachedSessionContext, cached.context == context {
-                if cached.discardWhenReleased {
-                    llama_free(cached.context)
-                    cachedSessionContext = nil
-                } else {
+            let unused: OpaquePointer? = sessionContextLock.withLock {
+                if var cached = cachedSessionContext, cached.context == context {
+                    if cached.discardWhenReleased {
+                        cachedSessionContext = nil
+                        return context
+                    }
                     cached.isCheckedOut = false
                     cachedSessionContext = cached
+                    return nil
                 }
-                return
+                return context
             }
-            llama_free(context)
+            // Free without the lock, as in `discardCachedSessionContext()`.
+            if let unused {
+                llama_free(unused)
+            }
         }
 
         /// Returns a context for the session along with the index of the first
@@ -480,13 +720,12 @@ import Foundation
             promptTokens: [llama_token],
             options: ResolvedGenerationOptions
         ) throws -> (context: OpaquePointer, startIndex: Int) {
-            let sessionID = ObjectIdentifier(session)
             sessionContextLock.lock()
             defer { sessionContextLock.unlock() }
 
             if var cached = cachedSessionContext,
                 !cached.isCheckedOut,
-                cached.sessionID == sessionID,
+                cached.owner.isOwner(session),
                 cached.contextSize == options.contextSize,
                 cached.batchSize == options.batchSize
             {
@@ -529,7 +768,7 @@ import Foundation
                 throw LlamaLanguageModelError.encoderOnlyModel
             }
             cachedSessionContext = CachedSessionContext(
-                sessionID: sessionID,
+                owner: SessionContextOwner(session),
                 context: context,
                 tokens: [],
                 contextSize: options.contextSize,
@@ -624,26 +863,37 @@ import Foundation
         ///     the model. When provided, prompts may include image segments,
         ///     which are encoded through the projector. Defaults to `nil`
         ///     (text only).
-        public init(
+        public convenience init(
             modelPath: String,
             gpuLayers: Int32 = LlamaLanguageModel.defaultGPULayerCount,
             mmprojPath: String? = nil
         ) {
-            self.modelPath = modelPath
+            self.init(
+                givenModelPath: modelPath,
+                givenMMProjPath: mmprojPath,
+                hubSource: nil,
+                gpuLayers: gpuLayers
+            )
+        }
+
+        init(
+            givenModelPath: String,
+            givenMMProjPath: String?,
+            hubSource: LlamaHubModelSource?,
+            gpuLayers: Int32
+        ) {
+            self.givenModelPath = givenModelPath
+            self.givenMMProjPath = givenMMProjPath
+            self.hubSource = hubSource
             self.gpuLayers = gpuLayers
-            self.mmprojPath = mmprojPath
             self.defaultOptions = ResolvedGenerationOptions()
         }
 
         deinit {
-            if let cached = cachedSessionContext {
-                llama_free(cached.context)
-            }
-            if let mtmdContext = mtmdContext {
-                mtmd_free(mtmdContext)
-            }
-            if let model = model {
-                llama_model_free(model)
+            // The resources free the cached context, the projector, and the model,
+            // unless the exit handler freed them already.
+            if let resources {
+                LlamaLifecycle.shared.free(resources)
             }
         }
 
@@ -710,92 +960,33 @@ import Foundation
             }
         }
 
+        /// Resolves a round of tool calls.
+        ///
+        /// The returned entry is the one that callbacks and tools saw,
+        /// so the caller records it rather than a new entry with a different ID.
         private func resolveToolCalls(
             _ parsedCalls: [LlamaParsedToolCall],
-            tools: [any Tool],
+            requestContext: LanguageModelSession.RequestContext,
+            offeredTools: [any Tool],
+            currentRoundEntries: [Transcript.Entry],
             session: LanguageModelSession
-        ) async throws -> ToolResolutionOutcome {
-            if parsedCalls.isEmpty { return .invocations([]) }
-
-            var toolsByName: [String: any Tool] = [:]
-            for tool in tools where toolsByName[tool.name] == nil {
-                toolsByName[tool.name] = tool
-            }
-
+        ) async throws -> (calls: Transcript.ToolCalls, outcome: ToolResolutionOutcome) {
             let transcriptCalls = try makeTranscriptToolCalls(from: parsedCalls)
-
-            if let delegate = session.toolExecutionDelegate {
-                await delegate.didGenerateToolCalls(transcriptCalls, in: session)
+            let callsEntry = Transcript.ToolCalls(transcriptCalls)
+            let entries = currentRoundEntries + [.toolCalls(callsEntry)]
+            switch try await session.resolveProfileToolCalls(
+                transcriptCalls,
+                requestContext: requestContext,
+                currentRoundEntries: entries,
+                offeredTools: offeredTools
+            ) {
+            case .stop(let calls):
+                return (callsEntry, .stop(calls: calls))
+            case .invocations(let invocations):
+                return (
+                    callsEntry, .invocations(invocations.map { ToolInvocationResult(call: $0.call, output: $0.output) })
+                )
             }
-
-            var decisions: [ToolExecutionDecision] = []
-            decisions.reserveCapacity(transcriptCalls.count)
-
-            if let delegate = session.toolExecutionDelegate {
-                for call in transcriptCalls {
-                    let decision = await delegate.toolCallDecision(for: call, in: session)
-                    if case .stop = decision {
-                        return .stop(calls: transcriptCalls)
-                    }
-                    decisions.append(decision)
-                }
-            } else {
-                decisions = Array(repeating: .execute, count: transcriptCalls.count)
-            }
-
-            var results: [ToolInvocationResult] = []
-            results.reserveCapacity(transcriptCalls.count)
-
-            for (index, call) in transcriptCalls.enumerated() {
-                switch decisions[index] {
-                case .stop:
-                    return .stop(calls: transcriptCalls)
-                case .provideOutput(let segments):
-                    let output = Transcript.ToolOutput(
-                        id: call.id,
-                        toolName: call.toolName,
-                        segments: segments
-                    )
-                    if let delegate = session.toolExecutionDelegate {
-                        await delegate.didExecuteToolCall(call, output: output, in: session)
-                    }
-                    results.append(ToolInvocationResult(call: call, output: output))
-                case .execute:
-                    guard let tool = toolsByName[call.toolName] else {
-                        let message = Transcript.Segment.text(.init(content: "Tool not found: \(call.toolName)"))
-                        let output = Transcript.ToolOutput(
-                            id: call.id,
-                            toolName: call.toolName,
-                            segments: [message]
-                        )
-                        if let delegate = session.toolExecutionDelegate {
-                            await delegate.didExecuteToolCall(call, output: output, in: session)
-                        }
-                        results.append(ToolInvocationResult(call: call, output: output))
-                        continue
-                    }
-
-                    do {
-                        let segments = try await tool.makeOutputSegments(from: call.arguments)
-                        let output = Transcript.ToolOutput(
-                            id: call.id,
-                            toolName: tool.name,
-                            segments: segments
-                        )
-                        if let delegate = session.toolExecutionDelegate {
-                            await delegate.didExecuteToolCall(call, output: output, in: session)
-                        }
-                        results.append(ToolInvocationResult(call: call, output: output))
-                    } catch {
-                        if let delegate = session.toolExecutionDelegate {
-                            await delegate.didFailToolCall(call, error: error, in: session)
-                        }
-                        throw LanguageModelSession.ToolCallError(tool: tool, underlyingError: error)
-                    }
-                }
-            }
-
-            return .invocations(results)
         }
 
         public func respond<Content>(
@@ -840,10 +1031,15 @@ import Foundation
             includeSchemaInPrompt: Bool,
             options: GenerationOptions
         ) async throws -> LanguageModelSession.Response<Content> where Content: Generable {
-            try ensureModelLoaded()
+            try await ensureModelLoaded()
 
             let runtimeOptions = resolvedOptions(from: options)
             let structuredOptions = resolvedStructuredOptions(from: options)
+
+            // The exit handler waits for this request's llama.cpp work,
+            // but not for its tool calls.
+            let operation = try LlamaLifecycle.shared.begin()
+            defer { operation.end() }
 
             // Structured output does not go through the projector yet.
             // Without an image marker, a prompt with an image throws
@@ -926,6 +1122,9 @@ import Foundation
                 }
 
                 usage.add(roundUsage)
+                // Generation stops early when the task is cancelled,
+                // so the text is incomplete and stays out of the transcript.
+                try Task.checkCancellation()
 
                 guard let format = toolContext?.format else {
                     text = outputFormat.streamingVisibleText(
@@ -945,16 +1144,17 @@ import Foundation
 
                 try session.recordToolRound(toolRounds, completed: allEntries)
 
-                let resolution = try await resolveToolCalls(
+                operation.suspend()
+                let (callsEntry, resolution) = try await resolveToolCalls(
                     parsedCalls,
-                    tools: requestContext.toolsForExecution(in: session, offeredTools: tools),
+                    requestContext: requestContext,
+                    offeredTools: tools,
+                    currentRoundEntries: allEntries,
                     session: session
                 )
                 switch resolution {
-                case .stop(let calls):
-                    if !calls.isEmpty {
-                        allEntries.append(.toolCalls(Transcript.ToolCalls(calls)))
-                    }
+                case .stop:
+                    allEntries.append(.toolCalls(callsEntry))
                     return try stoppedResponse(
                         generating: type,
                         provider: "Llama",
@@ -965,18 +1165,22 @@ import Foundation
                     guard !invocations.isEmpty else {
                         break generationLoop
                     }
-                    let callsEntry = Transcript.Entry.toolCalls(
-                        Transcript.ToolCalls(invocations.map(\.call))
-                    )
-                    allEntries.append(callsEntry)
-                    pendingEntries.append(callsEntry)
+                    allEntries.append(.toolCalls(callsEntry))
+                    pendingEntries.append(.toolCalls(callsEntry))
                     for invocation in invocations {
                         let outputEntry = Transcript.Entry.toolOutput(invocation.output)
                         allEntries.append(outputEntry)
                         pendingEntries.append(outputEntry)
                     }
+                    // `pendingEntries` go through the same conversion as history.
+                    for prompt in try await pendingPrompts(in: session) {
+                        allEntries.append(.prompt(prompt))
+                        pendingEntries.append(.prompt(prompt))
+                    }
                 }
+                try operation.resume()
             }
+            try operation.resume()
             if type == String.self {
                 return LanguageModelSession.Response(
                     content: text as! Content,
@@ -1012,6 +1216,7 @@ import Foundation
                 maxTokens: structuredOptions.maximumResponseTokens ?? 512,
                 options: structuredOptions
             )
+            try Task.checkCancellation()
             usage.add(structuredUsage)
             let generatedContent = try GeneratedContent(json: jsonString)
             let content = try type.init(generatedContent)
@@ -1082,10 +1287,14 @@ import Foundation
                 AsyncThrowingStream { continuation in
                     let task = Task {
                         do {
-                            try ensureModelLoaded()
+                            try await ensureModelLoaded()
 
                             let runtimeOptions = resolvedOptions(from: options)
                             let maxTokens = runtimeOptions.maximumResponseTokens ?? 100
+                            // The exit handler waits for this request's llama.cpp work,
+                            // but not for its tool calls.
+                            let operation = try LlamaLifecycle.shared.begin()
+                            defer { operation.end() }
                             let outputFormat = self.currentToolCallFormat()
                             let toolRounds = session.toolRoundLimit(for: "Llama", options: options)
                             var accumulatedEntries: [Transcript.Entry] = []
@@ -1198,37 +1407,40 @@ import Foundation
 
                                 try session.recordToolRound(toolRounds, completed: accumulatedEntries)
 
-                                let resolution = try await self.resolveToolCalls(
+                                operation.suspend()
+                                let (callsEntry, resolution) = try await self.resolveToolCalls(
                                     parsedCalls,
-                                    tools: requestContext.toolsForExecution(in: session, offeredTools: tools),
+                                    requestContext: requestContext,
+                                    offeredTools: tools,
+                                    currentRoundEntries: accumulatedEntries,
                                     session: session
                                 )
                                 switch resolution {
-                                case .stop(let calls):
+                                case .stop:
                                     emittedBase += roundVisible
-                                    if !calls.isEmpty {
-                                        accumulatedEntries.append(.toolCalls(Transcript.ToolCalls(calls)))
-                                        yieldSnapshot(emittedBase)
-                                    }
+                                    accumulatedEntries.append(.toolCalls(callsEntry))
+                                    yieldSnapshot(emittedBase)
                                     break generationLoop
                                 case .invocations(let invocations):
                                     guard !invocations.isEmpty else {
                                         emittedBase += roundVisible
                                         break generationLoop
                                     }
-                                    let callsEntry = Transcript.Entry.toolCalls(
-                                        Transcript.ToolCalls(invocations.map(\.call))
-                                    )
-                                    accumulatedEntries.append(callsEntry)
-                                    pendingEntries.append(callsEntry)
+                                    accumulatedEntries.append(.toolCalls(callsEntry))
+                                    pendingEntries.append(.toolCalls(callsEntry))
                                     for invocation in invocations {
                                         let outputEntry = Transcript.Entry.toolOutput(invocation.output)
                                         accumulatedEntries.append(outputEntry)
                                         pendingEntries.append(outputEntry)
                                     }
+                                    for prompt in try await pendingPrompts(in: session) {
+                                        accumulatedEntries.append(.prompt(prompt))
+                                        pendingEntries.append(.prompt(prompt))
+                                    }
                                     emittedBase += roundVisible
                                     yieldSnapshot(emittedBase)
                                 }
+                                try operation.resume()
                             }
 
                             if emittedBase != lastYieldedText {
@@ -1250,19 +1462,39 @@ import Foundation
 
         // MARK: - Private Helpers
 
-        private func ensureModelLoaded() throws {
+        /// Downloads a Hub model's files if needed, then loads the model.
+        func ensureModelLoaded() async throws {
+            // After the exit handler starts, don't list or download a Hub model's files.
+            try LlamaLifecycle.shared.stopIfExiting()
+            let files =
+                if let hubSource {
+                    try await hubSource.files()
+                } else {
+                    LlamaModelFiles(modelPath: givenModelPath, mmprojPath: givenMMProjPath)
+                }
+            // Don't start a load for a request that was cancelled during the download.
+            try Task.checkCancellation()
+            try loadModel(modelPath: files.modelPath, mmprojPath: files.mmprojPath)
+        }
+
+        private func loadModel(modelPath: String, mmprojPath: String?) throws {
             modelLoadLock.lock()
             defer { modelLoadLock.unlock() }
 
             guard !isModelLoaded else { return }
+
+            // The exit handler waits for this load.
+            // After the handler starts, this throws before the path is checked.
+            let operation = try LlamaLifecycle.shared.begin()
+            defer { operation.end() }
 
             // Check if model file exists
             guard FileManager.default.fileExists(atPath: modelPath) else {
                 throw LlamaLanguageModelError.invalidModelPath
             }
 
-            // Initialize backend lazily - must be done before loading model
-            llama_backend_init()
+            // Initialize the backend lazily, before loading the model.
+            LlamaRuntime.initialized
 
             tokenCache = nil
             vocab = nil
@@ -1280,6 +1512,7 @@ import Foundation
 
             let modelParams = createModelParams()
             guard let loadedModel = llama_model_load_from_file(modelPath, modelParams) else {
+                try LlamaLifecycle.shared.stopIfExiting()
                 throw LlamaLanguageModelError.modelLoadFailed
             }
 
@@ -1303,6 +1536,10 @@ import Foundation
             self.vocab = llama_model_get_vocab(loadedModel)
             self.tokenCache = StructuredGenerationTokenCache()
             self.isModelLoaded = true
+            let resources = LlamaModelResources(model: loadedModel, projector: mtmdContext)
+            self.resources = resources
+            LlamaLifecycle.shared.track(resources)
+            LlamaRuntime.registerExitHandler()
         }
 
         private func createModelParams() -> llama_model_params {
@@ -1311,6 +1548,8 @@ import Foundation
 
             // Try to reduce memory usage
             params.load_mode = LLAMA_LOAD_MODE_MMAP
+            // Returning false stops the load, so that the exit handler doesn't wait for all of it.
+            params.progress_callback = { _, _ in !LlamaLifecycle.shared.isStopping }
             return params
         }
 
@@ -1357,11 +1596,45 @@ import Foundation
             return params
         }
 
-        private func applySampling(
-            sampler: UnsafeMutablePointer<llama_sampler>,
-            effectiveTemperature: Float,
+        /// Creates the sampler chain for a generation.
+        ///
+        /// The chain keeps state between tokens, such as the recent tokens for the penalties.
+        /// Call `llama_sampler_sample`, which accepts the token that it returns,
+        /// or call `llama_sampler_apply` and then `llama_sampler_accept` once.
+        ///
+        /// - Parameters:
+        ///   - vocabularySize: The number of tokens in the model's vocabulary.
+        ///   - options: The options for the generation.
+        /// - Returns: The sampler chain, which the caller frees with `llama_sampler_free`.
+        static func makeSamplerChain(
+            vocabularySize: Int32,
+            options: ResolvedGenerationOptions
+        ) -> UnsafeMutablePointer<llama_sampler>? {
+            guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
+                return nil
+            }
+            if options.repeatPenalty != 1.0 || options.frequencyPenalty != 0.0 || options.presencePenalty != 0.0 {
+                llama_sampler_chain_add(
+                    sampler,
+                    llama_sampler_init_penalties(
+                        vocabularySize,
+                        options.repeatLastN,
+                        options.repeatPenalty,
+                        options.frequencyPenalty,
+                        options.presencePenalty
+                    )
+                )
+            }
+            addSamplers(to: sampler, vocabularySize: vocabularySize, options: options)
+            return sampler
+        }
+
+        private static func addSamplers(
+            to sampler: UnsafeMutablePointer<llama_sampler>,
+            vocabularySize: Int32,
             options: ResolvedGenerationOptions
         ) {
+            let effectiveTemperature = options.temperature
             if let mirostat = options.mirostat {
                 llama_sampler_chain_add(sampler, llama_sampler_init_temp(effectiveTemperature))
 
@@ -1370,7 +1643,7 @@ import Foundation
                     llama_sampler_chain_add(
                         sampler,
                         llama_sampler_init_mirostat(
-                            Int32(options.contextSize),
+                            vocabularySize,
                             options.seed,
                             tau,
                             eta,
@@ -1450,25 +1723,15 @@ import Foundation
                 contextSize: options.contextSize
             )
 
-            guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
+            guard
+                let samplerPointer = Self.makeSamplerChain(
+                    vocabularySize: llama_vocab_n_tokens(vocab),
+                    options: options
+                )
+            else {
                 throw LlamaLanguageModelError.decodingFailed
             }
-            defer { llama_sampler_free(sampler) }
-            let samplerPointer = UnsafeMutablePointer<llama_sampler>(sampler)
-
-            if options.repeatPenalty != 1.0 || options.frequencyPenalty != 0.0 || options.presencePenalty != 0.0 {
-                llama_sampler_chain_add(
-                    samplerPointer,
-                    llama_sampler_init_penalties(
-                        llama_vocab_n_tokens(vocab),
-                        options.repeatLastN,
-                        options.repeatPenalty,
-                        options.frequencyPenalty,
-                        options.presencePenalty
-                    )
-                )
-            }
-            applySampling(sampler: samplerPointer, effectiveTemperature: options.temperature, options: options)
+            defer { llama_sampler_free(samplerPointer) }
 
             let vocabSize = Int(llama_vocab_n_tokens(vocab))
             let initialPosition: Int32 = hasEncoder ? 1 : Int32(promptTokens.count)
@@ -1594,6 +1857,7 @@ import Foundation
             }
 
             mutating func decode(_ token: Int) async throws {
+                try LlamaLifecycle.shared.stopIfExiting()
                 let llamaToken = llama_token(token)
 
                 batch.pointee.n_tokens = 1
@@ -1653,7 +1917,7 @@ import Foundation
             }
         }
 
-        private func performTokenGeneration(
+        func performTokenGeneration(
             context: OpaquePointer,
             vocab: OpaquePointer,
             promptTokens: [llama_token],
@@ -1686,36 +1950,15 @@ import Foundation
                 startIndex: startIndex
             )
 
-            // Initialize sampler chain with options
-            guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
+            guard
+                let sampler = Self.makeSamplerChain(
+                    vocabularySize: llama_vocab_n_tokens(vocab),
+                    options: options
+                )
+            else {
                 throw LlamaLanguageModelError.decodingFailed
             }
             defer { llama_sampler_free(sampler) }
-            let samplerPtr = UnsafeMutablePointer<llama_sampler>(sampler)
-
-            let effectiveTemperature = Float(options.temperature)
-
-            // Apply repeat/frequency/presence penalties from custom options
-            let effectiveRepeatPenalty = options.repeatPenalty
-            let effectiveRepeatLastN = options.repeatLastN
-            let effectiveFrequencyPenalty = options.frequencyPenalty
-            let effectivePresencePenalty = options.presencePenalty
-
-            if effectiveRepeatPenalty != 1.0 || effectiveFrequencyPenalty != 0.0 || effectivePresencePenalty != 0.0 {
-                llama_sampler_chain_add(
-                    samplerPtr,
-                    llama_sampler_init_penalties(
-                        llama_vocab_n_tokens(vocab),
-                        effectiveRepeatLastN,
-                        effectiveRepeatPenalty,
-                        effectiveFrequencyPenalty,
-                        effectivePresencePenalty
-                    )
-                )
-            }
-
-            // Check for mirostat sampling (takes precedence over standard sampling)
-            applySampling(sampler: samplerPtr, effectiveTemperature: effectiveTemperature, options: options)
 
             // Generate tokens one by one
             // Track position - for encoder-decoder models, we start from position 1 (after decoder start token)
@@ -1728,13 +1971,18 @@ import Foundation
             var decodedTokens = promptTokens
 
             for _ in 0 ..< maxTokens {
+                #if DEBUG
+                    LlamaTestHooks.beforeToken.withLock { $0 }?()
+                #endif
                 if Task.isCancelled {
                     break
                 }
+                // The exit handler waits for this generation, so stop it early.
+                try LlamaLifecycle.shared.stopIfExiting()
 
-                // Sample next token from logits of the last token we just decoded
+                // Sample the next token from the logits of the last decoded token.
+                // llama_sampler_sample also accepts the token into the sampler chain.
                 let nextToken = llama_sampler_sample(sampler, context, batch.n_tokens - 1)
-                llama_sampler_accept(sampler, nextToken)
 
                 // Check for end of sequence
                 if !counts.acceptToken(isEndOfGeneration: llama_vocab_is_eog(vocab, nextToken)) {
@@ -1807,14 +2055,15 @@ import Foundation
                     }
                 }
                 for imageData in images {
-                    // Pinned to the current llama.swift signature. llama.cpp master adds a
-                    // trailing options argument to this helper; update alongside the dependency.
+                    // The options only configure video decoding,
+                    // and video input is rejected below.
                     let wrapper = imageData.withUnsafeBytes { raw -> mtmd_helper_bitmap_wrapper in
                         mtmd_helper_bitmap_init_from_buf(
                             mtmdContext,
                             raw.bindMemory(to: UInt8.self).baseAddress,
                             imageData.count,
-                            false
+                            false,
+                            mtmd_helper_init_opt_default()
                         )
                     }
                     if let videoContext = wrapper.video_ctx {
@@ -1870,25 +2119,15 @@ import Foundation
                 }
             }
 
-            guard let sampler = llama_sampler_chain_init(llama_sampler_chain_default_params()) else {
+            guard
+                let samplerPtr = Self.makeSamplerChain(
+                    vocabularySize: llama_vocab_n_tokens(vocab),
+                    options: options
+                )
+            else {
                 throw LlamaLanguageModelError.decodingFailed
             }
-            defer { llama_sampler_free(sampler) }
-            let samplerPtr = UnsafeMutablePointer<llama_sampler>(sampler)
-
-            if options.repeatPenalty != 1.0 || options.frequencyPenalty != 0.0 || options.presencePenalty != 0.0 {
-                llama_sampler_chain_add(
-                    samplerPtr,
-                    llama_sampler_init_penalties(
-                        llama_vocab_n_tokens(vocab),
-                        options.repeatLastN,
-                        options.repeatPenalty,
-                        options.frequencyPenalty,
-                        options.presencePenalty
-                    )
-                )
-            }
-            applySampling(sampler: samplerPtr, effectiveTemperature: options.temperature, options: options)
+            defer { llama_sampler_free(samplerPtr) }
 
             var batch = llama_batch_init(1, 0, 1)
             defer { llama_batch_free(batch) }
@@ -1901,9 +2140,11 @@ import Foundation
                 if Task.isCancelled {
                     break
                 }
+                // The exit handler waits for this generation, so stop it early.
+                try LlamaLifecycle.shared.stopIfExiting()
 
+                // llama_sampler_sample also accepts the token into the sampler chain.
                 let nextToken = llama_sampler_sample(samplerPtr, context, sampleIndex)
-                llama_sampler_accept(samplerPtr, nextToken)
 
                 if !counts.acceptToken(isEndOfGeneration: llama_vocab_is_eog(vocab, nextToken)) {
                     break
@@ -2044,6 +2285,7 @@ import Foundation
                 let capacity = Int(batchSize)
                 var start = startIndex
                 while start < promptTokens.count {
+                    try LlamaLifecycle.shared.stopIfExiting()
                     let count = min(capacity, promptTokens.count - start)
                     batch.n_tokens = Int32(count)
                     for i in 0 ..< count {

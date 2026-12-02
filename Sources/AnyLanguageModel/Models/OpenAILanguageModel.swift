@@ -487,6 +487,12 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         )
     }
 
+    private func buildHeaders() -> HTTPFields {
+        let apiKey = tokenProvider()
+        // A server that takes no key, given an empty one, is sent none.
+        return apiKey.isEmpty ? [:] : [.authorization: "Bearer \(apiKey)"]
+    }
+
     private func respond<Content>(
         within session: LanguageModelSession,
         to prompt: Prompt,
@@ -539,6 +545,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         let toolRounds = session.toolRoundLimit(for: "OpenAI", options: options)
         // Loop until no more tool calls
         while true {
+            // A transport may not stop for cancellation, so check before each request.
+            try Task.checkCancellation()
             let requestContext = try await session.resolvedRequestContext(
                 including: session.usesDynamicProfile ? entries : [],
                 options: options
@@ -583,9 +591,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
             )
 
             let url = baseURL.appendingPathComponent("chat/completions")
-            let body = try JSONEncoder().encode(params)
+            let body = try encodeRequestBody(params)
             let resp: ChatCompletions.Response = try await transport.fetch(
-                HTTPRequest(method: .post, url: url, headerFields: [.authorization: "Bearer \(tokenProvider())"]),
+                HTTPRequest(method: .post, url: url, headerFields: buildHeaders()),
                 body: body
             )
 
@@ -653,6 +661,10 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 )
                             )
                         }
+                        for prompt in try await pendingPrompts(in: session) {
+                            entries.append(.prompt(prompt))
+                            inFlightMessages.append(openAIUserMessage(prompt))
+                        }
                         if type == String.self { earlierText += toolCallMessage.content ?? "" }
                         continue
                     }
@@ -711,6 +723,8 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         let toolRounds = session.toolRoundLimit(for: "OpenAI", options: options)
         // Loop until no more tool calls
         while true {
+            // A transport may not stop for cancellation, so check before each request.
+            try Task.checkCancellation()
             let requestContext = try await session.resolvedRequestContext(
                 including: session.usesDynamicProfile ? entries : [],
                 options: options
@@ -754,10 +768,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 stream: false
             )
 
-            let encoder = JSONEncoder()
-            let body = try encoder.encode(params)
+            let body = try encodeRequestBody(params)
             let resp: Responses.Response = try await transport.fetch(
-                HTTPRequest(method: .post, url: url, headerFields: [.authorization: "Bearer \(tokenProvider())"]),
+                HTTPRequest(method: .post, url: url, headerFields: buildHeaders()),
                 body: body
             )
 
@@ -805,6 +818,10 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                     content: .text(convertSegmentsToToolContentString(output.segments))
                                 )
                             )
+                        }
+                        for prompt in try await pendingPrompts(in: session) {
+                            entries.append(.prompt(prompt))
+                            inFlightMessages.append(openAIUserMessage(prompt))
                         }
                         if type == String.self { earlierText += roundText }
                         continue
@@ -955,9 +972,9 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 includeUsage: baseURL.host == Self.defaultBaseURL.host
                             )
                         }
-                        let body = try JSONEncoder().encode(params)
+                        let body = try encodeRequestBody(params)
                         let url = baseURL.appendingPathComponent(path)
-                        let headers: HTTPFields = [.authorization: "Bearer \(tokenProvider())"]
+                        let headers: HTTPFields = buildHeaders()
                         var toolCalls: [OpenAIToolCall] = []
                         var roundReasoning = ChatCompletionsReasoning(host: baseURL.host)
 
@@ -1093,6 +1110,10 @@ public struct OpenAILanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                         content: .text(convertSegmentsToToolContentString(invocation.output.segments))
                                     )
                                 )
+                            }
+                            for prompt in try await pendingPrompts(in: session) {
+                                state.entries.append(.prompt(prompt))
+                                inFlightMessages.append(openAIUserMessage(prompt))
                             }
                         }
                         // This round's text now goes with its tool calls, so a response that
@@ -1713,6 +1734,12 @@ private struct ChatCompletionsReasoning {
     }
 }
 
+/// A prompt as OpenAI is sent it: in a transcript's history, and added to a response in
+/// progress (`pendingPrompts`), in the same form.
+private func openAIUserMessage(_ prompt: Transcript.Prompt) -> OpenAIMessage {
+    OpenAIMessage(role: .user, content: .blocks(convertSegmentsToOpenAIBlocks(prompt.segments)))
+}
+
 extension Transcript {
     /// The transcript as messages for a request to the API at `host`.
     fileprivate func toOpenAIMessages(host: String?) -> [OpenAIMessage] {
@@ -1732,12 +1759,7 @@ extension Transcript {
                     )
                 )
             case .prompt(let prompt):
-                messages.append(
-                    .init(
-                        role: .user,
-                        content: .blocks(convertSegmentsToOpenAIBlocks(prompt.segments))
-                    )
-                )
+                messages.append(openAIUserMessage(prompt))
             case .reasoning(let entry):
                 // Other providers' and hosts' reasoning stays display history.
                 pendingReasoning = entry

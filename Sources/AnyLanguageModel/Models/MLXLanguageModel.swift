@@ -923,8 +923,8 @@ import Foundation
             generateParameters: MLXLMCommon.GenerateParameters,
             context: ModelContext
         ) throws -> (
-            stream: AsyncStream<MLXLMCommon.Generation>, cache: [MLXLMCommon.KVCache], fullTokens: [Int32],
-            cachedTokenCount: Int, state: MLXLMCommon.LMOutput.State?
+            stream: AsyncStream<MLXLMCommon.Generation>, task: Task<Void, Never>, cache: [MLXLMCommon.KVCache],
+            fullTokens: [Int32], cachedTokenCount: Int, state: MLXLMCommon.LMOutput.State?
         ) {
             func start(
                 _ resolved: (
@@ -932,8 +932,8 @@ import Foundation
                     cachedTokenCount: Int, state: MLXLMCommon.LMOutput.State?
                 )
             ) throws -> (
-                stream: AsyncStream<MLXLMCommon.Generation>, cache: [MLXLMCommon.KVCache], fullTokens: [Int32],
-                cachedTokenCount: Int, state: MLXLMCommon.LMOutput.State?
+                stream: AsyncStream<MLXLMCommon.Generation>, task: Task<Void, Never>, cache: [MLXLMCommon.KVCache],
+                fullTokens: [Int32], cachedTokenCount: Int, state: MLXLMCommon.LMOutput.State?
             ) {
                 // Creating the iterator evaluates the prompt.
                 // Its state then anchors the next request that reuses this cache.
@@ -945,14 +945,14 @@ import Foundation
                     parameters: generateParameters
                 )
                 let state = iterator.state
-                let (stream, _) = MLXLMCommon.generateTask(
+                let (stream, task) = MLXLMCommon.generateTask(
                     promptTokenCount: resolved.input.text.tokens.size,
                     modelConfiguration: context.configuration,
                     tokenizer: context.tokenizer,
                     iterator: iterator,
                     toolCallPolicy: generateParameters.toolCallPolicy
                 )
-                return (stream, resolved.cache, resolved.fullTokens, resolved.cachedTokenCount, state)
+                return (stream, task, resolved.cache, resolved.fullTokens, resolved.cachedTokenCount, state)
             }
 
             let resolved = try resolveCache(
@@ -1166,6 +1166,16 @@ import Foundation
                         rejectedToolCall = rejectedToolCall ?? rejection
                     }
                 }
+                // The stream ends early when the task is cancelled,
+                // so the text is incomplete and stays out of the transcript.
+                // Generation goes on for a moment after the stream ends,
+                // so wait until it stops using the model and cache.
+                // The cache may hold part of the response, so it isn't kept.
+                if Task.isCancelled {
+                    await resolved.task.value
+                    removeSessionCache(for: session)
+                    throw CancellationError()
+                }
                 if let rejectedToolCall {
                     removeSessionCache(for: session)
                     throw MLXLMCommon.RejectedToolCallError(rejectedToolCall)
@@ -1185,16 +1195,16 @@ import Foundation
                 if !collectedToolCalls.isEmpty {
                     try session.recordToolRound(toolRounds, completed: allEntries)
 
-                    let resolution = try await resolveToolCalls(
+                    let (callsEntry, resolution) = try await resolveToolCalls(
                         collectedToolCalls,
-                        tools: requestContext.toolsForExecution(in: session, offeredTools: tools),
+                        requestContext: requestContext,
+                        offeredTools: tools,
+                        currentRoundEntries: allEntries,
                         session: session
                     )
                     switch resolution {
-                    case .stop(let calls):
-                        if !calls.isEmpty {
-                            allEntries.append(.toolCalls(Transcript.ToolCalls(calls)))
-                        }
+                    case .stop:
+                        allEntries.append(.toolCalls(callsEntry))
                         return try stoppedResponse(
                             generating: type,
                             provider: "MLX",
@@ -1203,13 +1213,17 @@ import Foundation
                         )
                     case .invocations(let invocations):
                         if !invocations.isEmpty {
-                            allEntries.append(.toolCalls(Transcript.ToolCalls(invocations.map(\.call))))
+                            allEntries.append(.toolCalls(callsEntry))
 
                             // Execute each tool and add results to chat
                             for invocation in invocations {
                                 allEntries.append(.toolOutput(invocation.output))
                             }
                             pendingChat += toolCallMessages(for: invocations, text: assistantText)
+                            for prompt in try await pendingPrompts(in: session) {
+                                allEntries.append(.prompt(prompt))
+                                pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
+                            }
 
                             // Continue loop to generate with tool results
                             continue
@@ -1241,6 +1255,7 @@ import Foundation
                 options: options,
                 includeSchemaInPrompt: includeSchemaInPrompt
             )
+            try Task.checkCancellation()
             usage.add(structuredUsage)
             let generatedContent = try GeneratedContent(json: jsonString)
             let content = try type.init(generatedContent)
@@ -1450,24 +1465,22 @@ import Foundation
 
                             try session.recordToolRound(toolRounds, completed: accumulatedEntries)
 
-                            let resolution = try await resolveToolCalls(
+                            let (callsEntry, resolution) = try await resolveToolCalls(
                                 collectedToolCalls,
-                                tools: requestContext.toolsForExecution(in: session, offeredTools: tools),
+                                requestContext: requestContext,
+                                offeredTools: tools,
+                                currentRoundEntries: accumulatedEntries,
                                 session: session
                             )
                             switch resolution {
-                            case .stop(let calls):
-                                if !calls.isEmpty {
-                                    accumulatedEntries.append(.toolCalls(Transcript.ToolCalls(calls)))
-                                    yieldSnapshot()
-                                }
+                            case .stop:
+                                accumulatedEntries.append(.toolCalls(callsEntry))
+                                yieldSnapshot()
                                 break toolLoop
                             case .invocations(let invocations):
                                 if invocations.isEmpty { break toolLoop }
 
-                                accumulatedEntries.append(
-                                    .toolCalls(Transcript.ToolCalls(invocations.map(\.call)))
-                                )
+                                accumulatedEntries.append(.toolCalls(callsEntry))
                                 for invocation in invocations {
                                     accumulatedEntries.append(.toolOutput(invocation.output))
                                 }
@@ -1475,6 +1488,11 @@ import Foundation
                                     for: invocations,
                                     text: String(accumulatedText.dropFirst(roundStartTextCount))
                                 )
+                                // As the transcript replays a prompt (`makeMLXChatMessage`).
+                                for prompt in try await pendingPrompts(in: session) {
+                                    accumulatedEntries.append(.prompt(prompt))
+                                    pendingChat.append(makeMLXChatMessage(from: prompt.segments, role: .user))
+                                }
                                 yieldSnapshot()
                             }
                         }
@@ -1867,98 +1885,33 @@ import Foundation
         return transcriptCalls
     }
 
+    /// Resolves a round of tool calls.
+    ///
+    /// The returned entry is the one that callbacks and tools saw,
+    /// so the caller records it rather than a new entry with a different ID.
     private func resolveToolCalls(
         _ toolCalls: [MLXLMCommon.ToolCall],
-        tools: [any Tool],
+        requestContext: LanguageModelSession.RequestContext,
+        offeredTools: [any Tool],
+        currentRoundEntries: [Transcript.Entry],
         session: LanguageModelSession
-    ) async throws -> ToolResolutionOutcome {
-        if toolCalls.isEmpty { return .invocations([]) }
-
-        var toolsByName: [String: any Tool] = [:]
-        for tool in tools {
-            if toolsByName[tool.name] == nil {
-                toolsByName[tool.name] = tool
-            }
-        }
-
+    ) async throws -> (calls: Transcript.ToolCalls, outcome: ToolResolutionOutcome) {
         let transcriptCalls = try makeTranscriptToolCalls(from: toolCalls)
-
-        if let delegate = session.toolExecutionDelegate {
-            await delegate.didGenerateToolCalls(transcriptCalls, in: session)
+        let callsEntry = Transcript.ToolCalls(transcriptCalls)
+        let entries = currentRoundEntries + [.toolCalls(callsEntry)]
+        switch try await session.resolveProfileToolCalls(
+            transcriptCalls,
+            requestContext: requestContext,
+            currentRoundEntries: entries,
+            offeredTools: offeredTools
+        ) {
+        case .stop(let calls):
+            return (callsEntry, .stop(calls: calls))
+        case .invocations(let invocations):
+            return (
+                callsEntry, .invocations(invocations.map { ToolInvocationResult(call: $0.call, output: $0.output) })
+            )
         }
-
-        guard !transcriptCalls.isEmpty else { return .invocations([]) }
-
-        var decisions: [ToolExecutionDecision] = []
-        decisions.reserveCapacity(transcriptCalls.count)
-
-        if let delegate = session.toolExecutionDelegate {
-            for call in transcriptCalls {
-                let decision = await delegate.toolCallDecision(for: call, in: session)
-                if case .stop = decision {
-                    return .stop(calls: transcriptCalls)
-                }
-                decisions.append(decision)
-            }
-        } else {
-            decisions = Array(repeating: .execute, count: transcriptCalls.count)
-        }
-
-        var results: [ToolInvocationResult] = []
-        results.reserveCapacity(transcriptCalls.count)
-
-        for (index, call) in transcriptCalls.enumerated() {
-            switch decisions[index] {
-            case .stop:
-                // This branch should be unreachable because `.stop` returns during decision collection.
-                // Keep it as a defensive guard in case that logic changes.
-                return .stop(calls: transcriptCalls)
-            case .provideOutput(let segments):
-                let output = Transcript.ToolOutput(
-                    id: call.id,
-                    toolName: call.toolName,
-                    segments: segments
-                )
-                if let delegate = session.toolExecutionDelegate {
-                    await delegate.didExecuteToolCall(call, output: output, in: session)
-                }
-                results.append(ToolInvocationResult(call: call, output: output))
-            case .execute:
-                guard let tool = toolsByName[call.toolName] else {
-                    let message = Transcript.Segment.text(.init(content: "Tool not found: \(call.toolName)"))
-                    let output = Transcript.ToolOutput(
-                        id: call.id,
-                        toolName: call.toolName,
-                        segments: [message]
-                    )
-                    if let delegate = session.toolExecutionDelegate {
-                        await delegate.didExecuteToolCall(call, output: output, in: session)
-                    }
-                    results.append(ToolInvocationResult(call: call, output: output))
-                    continue
-                }
-
-                do {
-                    let segments = try await tool.makeOutputSegments(from: call.arguments)
-                    let output = Transcript.ToolOutput(
-                        id: call.id,
-                        toolName: tool.name,
-                        segments: segments
-                    )
-                    if let delegate = session.toolExecutionDelegate {
-                        await delegate.didExecuteToolCall(call, output: output, in: session)
-                    }
-                    results.append(ToolInvocationResult(call: call, output: output))
-                } catch {
-                    if let delegate = session.toolExecutionDelegate {
-                        await delegate.didFailToolCall(call, error: error, in: session)
-                    }
-                    throw LanguageModelSession.ToolCallError(tool: tool, underlyingError: error)
-                }
-            }
-        }
-
-        return .invocations(results)
     }
 
     private func toGeneratedContent(_ args: [String: MLXLMCommon.JSONValue]) throws -> GeneratedContent {

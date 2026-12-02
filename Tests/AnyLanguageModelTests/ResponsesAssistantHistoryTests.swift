@@ -261,7 +261,190 @@ struct ResponsesAssistantHistoryTests {
 
         #expect(
             try Self.labels(transport.bodies[1]) == [
-                "user: Weather?", "assistant: Checking.", "call: call_1", "user: Thanks",
+                "user: Weather?", "assistant: Checking.", "call: call_1", "output: call_1", "user: Thanks",
+            ]
+        )
+    }
+
+    // MARK: Messages from a delegate
+
+    /// Hands over one message after the first round of tool calls.
+    private final class SteeringDelegate: ToolExecutionDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending: [AnyLanguageModel.Prompt]
+
+        init(_ message: String) {
+            pending = [AnyLanguageModel.Prompt(message)]
+        }
+
+        func pendingMessages(in session: LanguageModelSession) async -> [AnyLanguageModel.Prompt] {
+            lock.withLock {
+                defer { pending = [] }
+                return pending
+            }
+        }
+    }
+
+    /// A delegate's message doesn't start a new turn,
+    /// so the rounds before it keep their text on the next turn.
+    @Test(arguments: Builder.allCases, [false, true])
+    func aPendingMessageKeepsTheTextOfTheRoundBeforeIt(builder: Builder, streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.toolReply("Checking.", streaming: streaming),
+            try Self.textReply("Sunny.", streaming: streaming),
+            try Self.textReply("Bye.", streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: builder.makeModel(transport), tools: [WeatherTool()])
+        session.toolExecutionDelegate = SteeringDelegate("Be brief.")
+        let first = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        let inFlight = [
+            "user: Weather?", "assistant: Checking.", "call: call_1", "output: call_1", "user: Be brief.",
+        ]
+        #expect(first == "Checking.Sunny.")
+        #expect(try Self.labels(transport.bodies[1]) == inFlight)
+        #expect(try Self.labels(transport.bodies[2]) == inFlight + ["assistant: Sunny.", "user: Thanks"])
+    }
+
+    @Test(arguments: Builder.allCases, [false, true])
+    func aPendingMessageBetweenRoundsKeepsEachRoundsTextAfterSaving(builder: Builder, streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.toolReply("Checking.", streaming: streaming),
+            try Self.toolReply("Again.", callID: "call_2", streaming: streaming),
+            try Self.textReply("Sunny.", streaming: streaming),
+            try Self.textReply("Bye.", streaming: streaming),
+        ])
+        let source = LanguageModelSession(model: builder.makeModel(transport), tools: [WeatherTool()])
+        source.toolExecutionDelegate = SteeringDelegate("Be brief.")
+        _ = try await Self.ask(source, "Weather?", streaming: streaming)
+
+        let saved = try JSONEncoder().encode(source.transcript)
+        let session = LanguageModelSession(
+            model: builder.makeModel(transport),
+            transcript: try JSONDecoder().decode(Transcript.self, from: saved)
+        )
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(
+            try Self.labels(transport.bodies[3]) == [
+                "user: Weather?", "assistant: Checking.", "call: call_1", "output: call_1", "user: Be brief.",
+                "assistant: Again.", "call: call_2", "output: call_2", "assistant: Sunny.", "user: Thanks",
+            ]
+        )
+    }
+
+    @Test(arguments: Builder.allCases, [false, true])
+    func aPendingMessageKeepsTheRoundsTextOfAStructuredResponse(builder: Builder, streaming: Bool) async throws {
+        let json = #"{"text":"Hi"}"#
+        let transport = FakeTransport(replies: [
+            try Self.toolReply("Checking.", streaming: streaming),
+            try Self.toolReply("Again.", callID: "call_2", streaming: streaming),
+            try Self.textReply(json, streaming: streaming),
+            try Self.textReply("Bye.", streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: builder.makeModel(transport), tools: [WeatherTool()])
+        session.toolExecutionDelegate = SteeringDelegate("Be brief.")
+        _ =
+            try await streaming
+            ? session.streamResponse(to: "Hello", generating: Greeting.self).collect().content
+            : session.respond(to: "Hello", generating: Greeting.self).content
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        let labels = try Self.labels(transport.bodies[3])
+        #expect(
+            Array(labels.dropFirst()) == [
+                "assistant: Checking.", "call: call_1", "output: call_1", "user: Be brief.",
+                "assistant: Again.", "call: call_2", "output: call_2", "assistant: \(json)", "user: Thanks",
+            ]
+        )
+    }
+
+    @Test(arguments: Builder.allCases, [false, true])
+    func aPendingMessageBeforeAStoppedRoundKeepsEachRoundsText(builder: Builder, streaming: Bool) async throws {
+        final class StopSecondRound: ToolExecutionDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var pending = [AnyLanguageModel.Prompt("Be brief.")]
+            private var decisions = 0
+
+            func pendingMessages(in session: LanguageModelSession) async -> [AnyLanguageModel.Prompt] {
+                lock.withLock {
+                    defer { pending = [] }
+                    return pending
+                }
+            }
+
+            func toolCallDecision(
+                for toolCall: Transcript.ToolCall,
+                in session: LanguageModelSession
+            ) async -> ToolExecutionDecision {
+                lock.withLock {
+                    decisions += 1
+                    return decisions == 1 ? .execute : .stop
+                }
+            }
+        }
+        let transport = FakeTransport(replies: [
+            try Self.toolReply("Checking.", streaming: streaming),
+            try Self.toolReply("Again.", callID: "call_2", streaming: streaming),
+            try Self.textReply("Bye.", streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: builder.makeModel(transport), tools: [WeatherTool()])
+        session.toolExecutionDelegate = StopSecondRound()
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(
+            try Self.labels(transport.bodies[2]) == [
+                "user: Weather?", "assistant: Checking.", "call: call_1", "output: call_1", "user: Be brief.",
+                "assistant: Again.", "call: call_2", "output: call_2", "user: Thanks",
+            ]
+        )
+    }
+
+    @Test func aPendingMessageKeepsTheTextOfAChatCompletionsRound() async throws {
+        let transport = FakeTransport(replies: [
+            Self.chatToolReply("Checking."),
+            Self.chatTextReply("Sunny."),
+            Self.chatTextReply("Bye."),
+        ])
+        let session = LanguageModelSession(model: Self.chatModel(transport), tools: [WeatherTool()])
+        session.toolExecutionDelegate = SteeringDelegate("Be brief.")
+        _ = try await Self.ask(session, "Weather?", streaming: false)
+        _ = try await Self.ask(session, "Thanks", streaming: false)
+
+        #expect(
+            try Self.labels(transport.bodies[2]) == [
+                "user: Weather?", "assistant: Checking.", "call: call_1", "output: call_1", "user: Be brief.",
+                "assistant: Sunny.", "user: Thanks",
+            ]
+        )
+    }
+
+    /// A caller who edits the response still decides the text of the whole turn.
+    @Test(arguments: Builder.allCases)
+    func anEditedResponseAfterAPendingMessageSendsOnlyItsText(builder: Builder) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.toolReply("Checking.", streaming: false),
+            try Self.textReply("Sunny.", streaming: false),
+            try Self.textReply("Bye.", streaming: false),
+        ])
+        let source = LanguageModelSession(model: builder.makeModel(transport), tools: [WeatherTool()])
+        source.toolExecutionDelegate = SteeringDelegate("Be brief.")
+        _ = try await Self.ask(source, "Weather?", streaming: false)
+
+        let edited = Array(source.transcript).map { entry -> Transcript.Entry in
+            guard case .response(var response) = entry else { return entry }
+            response.segments = [.text(.init(content: "Edited."))]
+            return .response(response)
+        }
+        let session = LanguageModelSession(model: builder.makeModel(transport), transcript: Transcript(entries: edited))
+        _ = try await Self.ask(session, "Thanks", streaming: false)
+
+        #expect(
+            try Self.labels(transport.bodies[2]) == [
+                "user: Weather?", "call: call_1", "output: call_1", "user: Be brief.", "assistant: Edited.",
+                "user: Thanks",
             ]
         )
     }
@@ -810,13 +993,12 @@ struct ResponsesAssistantHistoryTests {
     }
 
     private static let mixedHandoffTurn = [
-        "user: Weather?", "call: call_a", "output: call_a",
+        "user: Weather?", "assistant: First.", "call: call_a", "output: call_a",
         "assistant: Checking.", "call: call_1", "output: call_1",
-        "assistant: First.Sunny.",
+        "assistant: Sunny.",
     ]
 
     /// Anthropic writes text and hands off to a builder that completes another tool round.
-    /// No tool round carries the Anthropic text, so the response replays it.
     @Test(arguments: Builder.allCases, [false, true])
     func aMixedHandoffFollowedByAToolRoundKeepsEveryText(to: Builder, streaming: Bool) async throws {
         let anthropic = FakeTransport(replies: [try Self.anthropicToolReply("First.", streaming: streaming)])
@@ -885,8 +1067,14 @@ struct ResponsesAssistantHistoryTests {
         _ = try await session.respond(to: "Thanks")
 
         #expect(first.content == "Checking.Sunny.")
-        let body = String(decoding: anthropic.bodies[1], as: UTF8.self)
-        #expect(body.contains("Checking.Sunny."))
+        let json = try #require(try JSONSerialization.jsonObject(with: anthropic.bodies[1]) as? [String: Any])
+        let messages = try #require(json["messages"] as? [[String: Any]])
+        try #require(messages.count == 5)
+        let beforeTool = try #require(messages[1]["content"] as? [[String: Any]])
+        #expect(beforeTool.compactMap { $0["type"] as? String } == ["text", "tool_use"])
+        #expect(beforeTool.first?["text"] as? String == "Checking.")
+        let afterTool = try #require(messages[3]["content"] as? [[String: Any]])
+        #expect(afterTool.compactMap { $0["text"] as? String } == ["Sunny."])
     }
 
     // MARK: Several tool rounds
@@ -1103,7 +1291,8 @@ struct ResponsesAssistantHistoryTests {
         let labels = try Self.labels(transport.bodies[1])
         #expect(
             Array(labels.dropFirst()) == [
-                "call: call_1", "assistant: \(edited ? redacted : #"{"text":"SECRET"}"#)", "user: Thanks",
+                "call: call_1", "output: call_1", "assistant: \(edited ? redacted : #"{"text":"SECRET"}"#)",
+                "user: Thanks",
             ]
         )
     }
@@ -1211,6 +1400,25 @@ struct ResponsesAssistantHistoryTests {
                 "user: Weather?", "call: call_1", "output: call_1", "assistant: Checking.Sunny.", "user: Thanks",
             ]
         )
+    }
+
+    // MARK: Tool outputs
+
+    /// A tool's output goes back as its text, not wrapped in a content block.
+    @Test(arguments: Builder.allCases, [false, true])
+    func aToolOutputIsSentAsItsText(builder: Builder, streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.toolReply(streaming: streaming),
+            try Self.textReply("Sunny.", streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: builder.makeModel(transport), tools: [WeatherTool()])
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+
+        let output = try #require(
+            try Self.input(transport.bodies[1]).first { $0["type"] as? String == "function_call_output" }
+        )
+        #expect(output["call_id"] as? String == "call_1")
+        #expect(output["output"] as? String == "The weather in Paris is sunny and 72°F / 23°C")
     }
 
     // MARK: Server state

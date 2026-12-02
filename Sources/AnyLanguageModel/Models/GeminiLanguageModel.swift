@@ -264,6 +264,8 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         let toolRounds = session.toolRoundLimit(for: "Gemini", options: options)
         // Multi-turn conversation loop for tool calling
         while true {
+            // A transport may not stop for cancellation, so check before each request.
+            try Task.checkCancellation()
             let requestContext = try await session.resolvedRequestContext(
                 including: session.usesDynamicProfile ? entries : [],
                 options: options
@@ -296,6 +298,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 serverTools: effectiveServerTools
             )
             let params = try createGenerateContentParams(
+                systemInstruction: requestContext.transcript.geminiSystemInstruction,
                 contents: try geminiContents(
                     from: requestContext,
                     saying: schemaInstructions,
@@ -309,7 +312,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 jsonMode: effectiveJsonMode
             )
 
-            let body = try JSONEncoder().encode(params)
+            let body = try encodeRequestBody(params)
 
             let response: GeminiGenerateContentResponse = try await transport.fetch(
                 HTTPRequest(method: .post, url: url, headerFields: headers),
@@ -322,13 +325,13 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 throw GeminiError.noCandidate
             }
 
-            let functionCalls: [GeminiFunctionCall] =
-                firstCandidate.content.parts?.compactMap { part in
-                    if case .functionCall(let call) = part { return call }
-                    return nil
-                } ?? []
+            let parts = partsWithoutThoughts(firstCandidate.content.parts)
+            let functionCalls: [GeminiFunctionCall] = parts.compactMap { part in
+                if case .functionCall(let call) = part { return call }
+                return nil
+            }
             let providerMetadata = try textPartMetadata(
-                firstCandidate.content.parts ?? [],
+                parts,
                 includeUnsignedText: !functionCalls.isEmpty
             )
 
@@ -357,15 +360,19 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                     for invocation in invocations {
                         entries.append(.toolOutput(invocation.output))
                     }
+                    // `entries` go through the same conversion as history.
+                    for prompt in try await pendingPrompts(in: session) {
+                        entries.append(.prompt(prompt))
+                    }
 
-                    if type == String.self { earlierText += textPartsText(firstCandidate.content.parts) }
+                    if type == String.self { earlierText += textPartsText(parts) }
 
                     // Continue the loop to send the next request with tool results
                     continue
                 }
             } else {
                 // No function calls, extract final text and return
-                let text = earlierText + textPartsText(firstCandidate.content.parts)
+                let text = earlierText + textPartsText(parts)
 
                 if type == String.self {
                     return LanguageModelSession.Response(
@@ -485,6 +492,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             serverTools: effectiveServerTools
                         )
                         let params = try createGenerateContentParams(
+                            systemInstruction: requestContext.transcript.geminiSystemInstruction,
                             contents: try geminiContents(
                                 from: requestContext,
                                 saying: schemaInstructions,
@@ -497,7 +505,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             thinking: effectiveThinking,
                             jsonMode: effectiveJsonMode
                         )
-                        let body = try JSONEncoder().encode(params)
+                        let body = try encodeRequestBody(params)
                         let stream: AsyncThrowingStream<GeminiGenerateContentResponse, any Error> =
                             transport.fetchEventStream(
                                 HTTPRequest(method: .post, url: url, headerFields: headers),
@@ -509,7 +517,7 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         for try await chunk in stream {
                             state.usage.merge(chunk.usageMetadata?.reportedUsage)
                             var yieldedText = false
-                            for part in chunk.candidates.first?.content.parts ?? [] {
+                            for part in partsWithoutThoughts(chunk.candidates.first?.content.parts) {
                                 parts.append(part)
                                 switch part {
                                 case .text(let textPart):
@@ -544,13 +552,23 @@ public struct GeminiLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                         switch resolution {
                         case .stop:
                             state.entries.append(.toolCalls(callsEntry))
-                            continuation.yield(try state.stoppedSnapshot(provider: "Gemini"))
+                            continuation.yield(
+                                try state.stoppedSnapshot(
+                                    provider: "Gemini",
+                                    providerMetadata: state.responseText.isEmpty
+                                        ? stoppedResponseContentMetadata
+                                        : nil
+                                )
+                            )
                             continuation.finish()
                             return
                         case .invocations(let invocations):
                             state.entries.append(.toolCalls(callsEntry))
                             for invocation in invocations {
                                 state.entries.append(.toolOutput(invocation.output))
+                            }
+                            for prompt in try await pendingPrompts(in: session) {
+                                state.entries.append(.prompt(prompt))
                             }
                         }
                         if let snapshot = state.snapshot() { continuation.yield(snapshot) }
@@ -612,6 +630,7 @@ private func convertSchemaToGeminiFormat(_ schema: GenerationSchema) throws -> J
 }
 
 private func createGenerateContentParams<Content: Generable>(
+    systemInstruction: String?,
     contents: [GeminiContent],
     tools: [GeminiTool]?,
     generating type: Content.Type,
@@ -623,6 +642,12 @@ private func createGenerateContentParams<Content: Generable>(
     var params: [String: JSONValue] = [
         "contents": try JSONValue(contents)
     ]
+
+    if let systemInstruction {
+        params["systemInstruction"] = .object([
+            "parts": .array([.object(["text": .string(systemInstruction)])])
+        ])
+    }
 
     if let tools, !tools.isEmpty {
         params["tools"] = try .array(tools.map { try $0.jsonValue })
@@ -761,13 +786,27 @@ private func resolveFunctionCalls(
 }
 
 /// Joins the text parts of a Gemini response.
-private func textPartsText(_ parts: [GeminiPart]?) -> String {
-    parts?.compactMap { part -> String? in
+private func textPartsText(_ parts: [GeminiPart]) -> String {
+    parts.compactMap { part -> String? in
         switch part {
         case .text(let t): return t.text
         default: return nil
         }
-    }.joined() ?? ""
+    }.joined()
+}
+
+/// The parts of a Gemini response without the model's thoughts.
+///
+/// With thinking on, Gemini sends thought summaries as text parts marked `thought`.
+/// They aren't part of the answer, so they stay out of the response text
+/// and don't go back as model text.
+/// A thought part's signature stays, on a part without text.
+private func partsWithoutThoughts(_ parts: [GeminiPart]?) -> [GeminiPart] {
+    (parts ?? []).compactMap { part in
+        guard case .text(let text) = part, text.thought == true else { return part }
+        guard let signature = text.thoughtSignature else { return nil }
+        return .text(GeminiTextPart(text: "", thoughtSignature: signature))
+    }
 }
 
 private func toGeminiFunctionResponse(
@@ -849,17 +888,34 @@ private func geminiFunctionResponseData(from url: URL) throws -> GeminiInlineDat
 // MARK: - Supporting Types
 
 extension Transcript {
+    /// The text of the transcript's instructions, for the request's `systemInstruction` field,
+    /// or `nil` if it has none.
+    ///
+    /// Gemini takes instructions in that field, outside `contents`,
+    /// so they don't go to the model as something the user said.
+    /// The field takes only text, so image segments are left out.
+    /// Each instructions entry is kept, in order.
+    fileprivate var geminiSystemInstruction: String? {
+        let text = compactMap { entry -> String? in
+            guard case .instructions(let instructions) = entry else { return nil }
+            return instructions.segments.compactMap { segment -> String? in
+                switch segment {
+                case .text(let text): text.content
+                case .structure(let structure): structure.content.jsonString
+                case .image: nil
+                }
+            }.joined(separator: "\n")
+        }.filter { !$0.isEmpty }.joined(separator: "\n")
+        return text.isEmpty ? nil : text
+    }
+
     fileprivate func toGeminiContent() throws -> [GeminiContent] {
         var messages = [GeminiContent]()
         for item in geminiReplayEntries {
             switch item {
-            case .instructions(let instructions):
-                messages.append(
-                    .init(
-                        role: .user,
-                        parts: convertSegmentsToGeminiParts(instructions.segments)
-                    )
-                )
+            case .instructions:
+                // Sent in the request's `systemInstruction` field; see `geminiSystemInstruction`.
+                continue
             case .prompt(let prompt):
                 messages.append(
                     .init(
@@ -1119,7 +1175,7 @@ extension Transcript {
                 resolveStringTurn(in: &entries, turn: turn.range, isLast: turn.isLast, removed: &removed)
             }
         }
-        return entries.indices.filter { !removed.contains($0) }.map { entries[$0] }
+        return addingNotExecutedToolOutputs(to: entries.indices.filter { !removed.contains($0) }.map { entries[$0] })
     }
 
     private func resolveStringTurn(

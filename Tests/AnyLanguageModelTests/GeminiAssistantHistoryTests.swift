@@ -86,6 +86,55 @@ struct GeminiAssistantHistoryTests {
         Edit.allCases.flatMap { edit in [(edit, false), (edit, true)] }
     }
 
+    private static func thought(_ text: String, signature: String? = nil) -> [String: Any] {
+        var part = Self.text(text, signature: signature)
+        part["thought"] = true
+        return part
+    }
+
+    /// With thinking on, thought parts aren't part of the answer and don't go back as model text.
+    /// A thought's signature goes back on a part without text.
+    @Test(arguments: [false, true])
+    func thoughtsArentInTheAnswerOrTheNextRequest(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.reply(
+                parts: [Self.thought("THOUGHT", signature: "thought-signature"), Self.text("Sunny.")],
+                streaming: streaming
+            ),
+            try Self.reply(parts: [Self.text("Bye.")], streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport))
+        let answer = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(answer == "Sunny.")
+        #expect(
+            try Self.labels(transport.bodies[1]) == [
+                "user: Weather?", "model:  #thought-signature", "model: Sunny.", "user: Thanks",
+            ]
+        )
+    }
+
+    @Test(arguments: [false, true])
+    func thoughtsOfAToolRoundArentInTheAnswerOrTheNextRequest(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.reply(parts: [Self.thought("THOUGHT"), Self.call], streaming: streaming),
+            try Self.reply(parts: [Self.thought("THOUGHT"), Self.text("Sunny.")], streaming: streaming),
+            try Self.reply(parts: [Self.text("Bye.")], streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+        let answer = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(answer == "Sunny.")
+        #expect(try Self.labels(transport.bodies[1]) == ["user: Weather?", "call #call-signature", "output"])
+        #expect(
+            try Self.labels(transport.bodies[2]) == [
+                "user: Weather?", "call #call-signature", "output", "model: Sunny.", "user: Thanks",
+            ]
+        )
+    }
+
     @Test(arguments: Self.cases)
     func aSignedAnswerFollowsItsEdits(edit: Edit, streaming: Bool) async throws {
         let transport = FakeTransport(replies: [
@@ -161,6 +210,28 @@ struct GeminiAssistantHistoryTests {
         )
     }
 
+    /// A delegate's message doesn't start a new turn,
+    /// so the round before it keeps its text and the text's place on the next turn.
+    @Test(arguments: [false, true])
+    func aPendingMessageKeepsTheTextOfTheRoundBeforeIt(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.reply(parts: [Self.text("Checking."), Self.call], streaming: streaming),
+            try Self.reply(parts: [Self.text("Sunny.")], streaming: streaming),
+            try Self.reply(parts: [Self.text("Bye.")], streaming: streaming),
+        ])
+        let session = Self.session(transport, edit: .none)
+        session.toolExecutionDelegate = SteeringGeminiDelegate()
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(
+            try Self.labels(transport.bodies[2]) == [
+                "user: Weather?", "model: Checking.", "call #call-signature", "output", "user: Be brief.",
+                "model: Sunny.", "user: Thanks",
+            ]
+        )
+    }
+
     /// A saved transcript has the same metadata, whichever release wrote it.
     @Test(arguments: [false, true])
     func aSavedTranscriptReplaysItsPartsAndSignatures(edited: Bool) async throws {
@@ -204,7 +275,47 @@ struct GeminiAssistantHistoryTests {
 
         #expect(
             try Self.labels(transport.bodies[1]) == [
-                "user: Weather?", "model: Checking. #round-signature", "call #call-signature", "user: Thanks",
+                "user: Weather?", "model: Checking. #round-signature", "call #call-signature", "output",
+                "user: Thanks",
+            ]
+        )
+    }
+
+    @Test(arguments: [false, true])
+    func aStoppedToolRoundWithoutTextOmitsEmptyModelMessage(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.reply(parts: [Self.call], streaming: streaming),
+            try Self.reply(parts: [Self.text("Bye.")], streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+        session.toolExecutionDelegate = StoppingGeminiDelegate()
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(
+            try Self.labels(transport.bodies[1]) == [
+                "user: Weather?", "call #call-signature", "output", "user: Thanks",
+            ]
+        )
+    }
+
+    @Test(arguments: [false, true])
+    func aStoppedToolRoundWithSignedThoughtOmitsEmptyModelMessage(streaming: Bool) async throws {
+        let transport = FakeTransport(replies: [
+            try Self.reply(
+                parts: [Self.thought("THOUGHT", signature: "thought-signature"), Self.call],
+                streaming: streaming
+            ),
+            try Self.reply(parts: [Self.text("Bye.")], streaming: streaming),
+        ])
+        let session = LanguageModelSession(model: Self.model(transport), tools: [WeatherTool()])
+        session.toolExecutionDelegate = StoppingGeminiDelegate()
+        _ = try await Self.ask(session, "Weather?", streaming: streaming)
+        _ = try await Self.ask(session, "Thanks", streaming: streaming)
+
+        #expect(
+            try Self.labels(transport.bodies[1]) == [
+                "user: Weather?", "model:  #thought-signature", "call #call-signature", "output", "user: Thanks",
             ]
         )
     }
@@ -325,10 +436,24 @@ struct GeminiAssistantHistoryTests {
         #expect(
             Array(labels.dropFirst()) == [
                 "call #call-signature",
+                "output",
                 edited ? #"model: {"text":"REDACTED"}"# : #"model: {"text":"SECRET"}"#,
                 "user: Thanks",
             ]
         )
+    }
+}
+
+/// Hands over one message after the first round of tool calls.
+private final class SteeringGeminiDelegate: ToolExecutionDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = [AnyLanguageModel.Prompt("Be brief.")]
+
+    func pendingMessages(in session: LanguageModelSession) async -> [AnyLanguageModel.Prompt] {
+        lock.withLock {
+            defer { pending = [] }
+            return pending
+        }
     }
 }
 

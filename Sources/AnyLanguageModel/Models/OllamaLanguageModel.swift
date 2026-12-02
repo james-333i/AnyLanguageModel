@@ -17,6 +17,16 @@ import OrderedCollections
 /// ```swift
 /// let model = OllamaLanguageModel(model: "qwen2.5")
 /// ```
+///
+/// To use Ollama's cloud directly, without a local server, give its URL and an API key:
+///
+/// ```swift
+/// let model = OllamaLanguageModel(
+///     baseURL: URL(string: "https://ollama.com")!,
+///     apiKey: "your-api-key",
+///     model: "gpt-oss:120b"
+/// )
+/// ```
 public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLanguageModel {
     /// The reason the model is unavailable.
     /// This model is always available.
@@ -65,6 +75,10 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
     private let transport: any HTTPTransport
     let profileRequestIdentity = UUID()
 
+    /// The closure providing the API key sent with each request, when there is one: a local
+    /// server asks for none, and an empty key is not sent.
+    private let tokenProvider: (@Sendable () -> String)?
+
     /// Creates an Ollama language model.
     ///
     /// - Parameters:
@@ -81,15 +95,68 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         responseStartTimeout: Duration? = nil,
         transport: any HTTPTransport = makeDefaultTransport(),
     ) {
+        self.init(
+            baseURL: baseURL,
+            tokenProvider: nil,
+            model: model,
+            responseStartTimeout: responseStartTimeout,
+            transport: transport
+        )
+    }
+
+    /// Creates an Ollama language model that sends an API key with each request, as a bearer
+    /// token, as Ollama's cloud at `https://ollama.com` asks.
+    ///
+    /// - Parameters:
+    ///   - baseURL: The base URL for the Ollama server. Defaults to `http://localhost:11434`.
+    ///   - apiKey: Your Ollama API key or a closure that returns it, asked for each request.
+    ///     An empty key is not sent.
+    ///   - model: The model identifier (for example, "qwen2.5" or "llama3.3").
+    ///   - responseStartTimeout: How long to wait for a streamed response to start, or `nil`, the
+    ///     default, for the transport to decide: a URL session waits as its configuration says, and
+    ///     AsyncHTTPClient up to 180 seconds. On Linux, a URL session waits whole seconds, so it
+    ///     rounds up to the next one.
+    ///   - transport: How it sends its requests: by default ``makeDefaultTransport()``.
+    public init(
+        baseURL: URL = defaultBaseURL,
+        apiKey tokenProvider: @escaping @autoclosure @Sendable () -> String,
+        model: String,
+        responseStartTimeout: Duration? = nil,
+        transport: any HTTPTransport = makeDefaultTransport(),
+    ) {
+        self.init(
+            baseURL: baseURL,
+            tokenProvider: tokenProvider,
+            model: model,
+            responseStartTimeout: responseStartTimeout,
+            transport: transport
+        )
+    }
+
+    private init(
+        baseURL: URL,
+        tokenProvider: (@Sendable () -> String)?,
+        model: String,
+        responseStartTimeout: Duration?,
+        transport: any HTTPTransport
+    ) {
         var baseURL = baseURL
         if !baseURL.path.hasSuffix("/") {
             baseURL = baseURL.appendingPathComponent("")
         }
 
         self.baseURL = baseURL
+        self.tokenProvider = tokenProvider
         self.model = model
         self.responseStartTimeout = responseStartTimeout
         self.transport = transport
+    }
+
+    /// The fields each request carries: its API key, when it has one.
+    private var headerFields: HTTPFields {
+        guard let apiKey = tokenProvider?() else { return [:] }
+        // A server that takes no key, given an empty one, is sent none.
+        return apiKey.isEmpty ? [:] : [.authorization: "Bearer \(apiKey)"]
     }
 
     /// Creates a model that sends its requests with `session`.
@@ -160,6 +227,8 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
         let toolRounds = session.toolRoundLimit(for: "Ollama", options: options)
 
         while true {
+            // A transport may not stop for cancellation, so check before each request.
+            try Task.checkCancellation()
             let requestContext = try await session.resolvedRequestContext(
                 including: session.usesDynamicProfile ? entries : [],
                 options: options
@@ -205,11 +274,12 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                 parameters: extractTopLevelChatParameters(requestContext.options)
             )
             let reply: ChatReply = try await transport.fetch(
-                HTTPRequest(method: .post, url: url),
-                body: try encodeChatParams(params),
+                HTTPRequest(method: .post, url: url, headerFields: headerFields),
+                body: try encodeRequestBody(params),
                 dateDecodingStrategy: .iso8601WithFractionalSeconds
             )
             let chatResponse = try reply.response()
+            guard chatResponse.done else { throw OllamaError.incompleteResponse }
             usage.add(chatResponse.reportedUsage)
             let thinking = chatResponse.message.thinking ?? ""
             let reasoning = thinking.isEmpty ? nil : Transcript.Reasoning.ollama(thinking)
@@ -260,6 +330,10 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                 toolName: invocation.call.toolName
                             )
                         )
+                    }
+                    for prompt in try await pendingPrompts(in: session) {
+                        entries.append(.prompt(prompt))
+                        inFlightMessages.append(ollamaUserMessage(prompt))
                     }
                     if type == String.self { earlierText += chatResponse.message.content ?? "" }
                     continue
@@ -386,15 +460,16 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             format: format,
                             parameters: extractTopLevelChatParameters(requestContext.options)
                         )
-                        let body = try encodeChatParams(params)
+                        let body = try encodeRequestBody(params)
                         let chunks: AsyncThrowingStream<ChatReply, any Error> = transport.fetchStream(
-                            HTTPRequest(method: .post, url: url),
+                            HTTPRequest(method: .post, url: url, headerFields: headerFields),
                             body: body,
                             dateDecodingStrategy: .iso8601WithFractionalSeconds,
                             timeout: responseStartTimeout
                         )
                         var toolCalls: [OllamaToolCall] = []
                         var thinking = ""
+                        var done = false
                         for try await reply in chunks {
                             let chunk = try reply.response()
                             state.usage.merge(chunk.reportedUsage)
@@ -404,8 +479,13 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             if chunk.message.content != nil || chunk.reportedUsage != nil {
                                 if let snapshot = state.snapshot() { continuation.yield(snapshot) }
                             }
-                            if chunk.done { break }
+                            if chunk.done {
+                                done = true
+                                break
+                            }
                         }
+                        try Task.checkCancellation()
+                        guard done else { throw OllamaError.incompleteResponse }
                         guard !toolCalls.isEmpty else {
                             // The final round's reasoning reaches the last snapshot.
                             if !thinking.isEmpty {
@@ -414,7 +494,6 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                             }
                             break
                         }
-                        try Task.checkCancellation()
                         try session.recordToolRound(toolRounds, completed: state.entries)
                         if !thinking.isEmpty {
                             let reasoning = Transcript.Reasoning.ollama(thinking)
@@ -458,6 +537,10 @@ public struct OllamaLanguageModel: LanguageModel, ProfileRequestIdentifiedLangua
                                         toolName: invocation.call.toolName
                                     )
                                 )
+                            }
+                            for prompt in try await pendingPrompts(in: session) {
+                                state.entries.append(.prompt(prompt))
+                                inFlightMessages.append(ollamaUserMessage(prompt))
                             }
                         }
                         if let snapshot = state.snapshot() { continuation.yield(snapshot) }
@@ -610,14 +693,6 @@ private func convertToolToOllamaFormat(_ tool: any Tool) throws -> [String: JSON
     ]
 }
 
-private func encodeChatParams(_ params: [String: JSONValue]) throws -> Data {
-    let encoder = JSONEncoder()
-    // Ollama reuses prompt prefixes only when their serialized bytes match.
-    // Dictionary iteration order must not vary between equivalent requests.
-    encoder.outputFormatting = [.sortedKeys]
-    return try encoder.encode(params)
-}
-
 private func convertSchemaToOllamaFormat(_ schema: GenerationSchema) throws -> JSONSchema {
     // Ollama's documentation doesn't list `const`.
     try schema.inlinedJSONSchema(constantsAsEnums: true)
@@ -705,7 +780,7 @@ private extension Transcript {
         // A model's reasoning goes back with the assistant message it came before, as Ollama
         // takes it: a reasoning model goes on from its reasoning, not from nothing.
         var reasoning: String?
-        return try compactMap { entry -> OllamaMessage? in
+        return try addingNotExecutedToolOutputs(to: Array(self)).compactMap { entry -> OllamaMessage? in
             if case .reasoning(let entry) = entry {
                 // Only Ollama's own: another provider's reasoning is its own to replay.
                 if entry.origin == .ollama {
@@ -788,6 +863,13 @@ private extension [Transcript.Segment] {
     }
 }
 
+/// A prompt as Ollama is sent it, the way a transcript replays one (a user message carries no
+/// thinking), added to a response in progress (`pendingPrompts`).
+private func ollamaUserMessage(_ prompt: Transcript.Prompt) -> OllamaMessage {
+    let (text, images) = convertSegmentsToOllama(prompt.segments)
+    return .init(role: .user, content: text, thinking: nil, images: images.isEmpty ? nil : images)
+}
+
 private func convertSegmentsToOllama(_ segments: [Transcript.Segment]) -> (String, [String]) {
     var textParts: [String] = []
     var images: [String] = []
@@ -810,8 +892,10 @@ private func convertSegmentsToOllama(_ segments: [Transcript.Segment]) -> (Strin
     return (textParts.joined(separator: "\n"), images)
 }
 
-/// An error Ollama reported in place of a chat response, with its own message.
+/// An error reported by Ollama or detected while reading its response.
 struct OllamaError: Error, Sendable, CustomStringConvertible {
+    static let incompleteResponse = Self(message: "The response ended before Ollama sent done: true.")
+
     let message: String
 
     var description: String { "Ollama: \(message)" }
