@@ -103,7 +103,7 @@ Add this package to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.4.1")
+    .package(url: "https://github.com/huggingface/AnyLanguageModel", from: "1.5.0")
 ]
 ```
 
@@ -134,7 +134,7 @@ To enable specific traits, specify them in your package's dependencies:
 dependencies: [
     .package(
         url: "https://github.com/huggingface/AnyLanguageModel.git",
-        from: "1.4.1",
+        from: "1.5.0",
         traits: ["CoreML", "MLX"] // Enable CoreML and MLX support
     )
 ]
@@ -151,7 +151,7 @@ dependencies: [
 > dependencies: [
 >     .package(
 >         url: "https://github.com/huggingface/AnyLanguageModel.git",
->         from: "1.4.1",
+>         from: "1.5.0",
 >         traits: ["CoreML", "MLX", "Llama"]
 >     ),
 >     .package(url: "https://github.com/huggingface/swift-transformers", from: "1.0.0"),           // CoreML
@@ -877,6 +877,10 @@ and when a session replays its transcript:
   Hosts that serve Chat Completions don't agree on these fields,
   so an entry goes back only in requests to the host that wrote it.
 
+`MLXLanguageModel` populates these entries too, but doesn't replay them from the transcript.
+During a response's tool rounds,
+it sends each thought back to models that mark it with tags in their text, such as Qwen3's `<think>`.
+
 For example, with Anthropic:
 
 ```swift
@@ -1437,7 +1441,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.4.1",
+    from: "1.5.0",
     traits: ["CoreML"]
 )
 ```
@@ -1537,7 +1541,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.4.1",
+    from: "1.5.0",
     traits: ["MLX"]
 )
 ```
@@ -1588,7 +1592,7 @@ Enable the trait in Package.swift:
 ```swift
 .package(
     url: "https://github.com/huggingface/AnyLanguageModel.git",
-    from: "1.4.1",
+    from: "1.5.0",
     traits: ["Llama"]
 )
 ```
